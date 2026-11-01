@@ -16,7 +16,7 @@ import numpy as np
 
 from desktop_app.kinematics.dimension import Workspace
 from desktop_app.kinematics.five_bar import KinematicsError, Point
-from desktop_app.utils.settings import get_settings
+from desktop_app.utils.settings import JointLimitsConfig, get_settings
 
 
 class TrajectoryError(KinematicsError):
@@ -121,3 +121,42 @@ def straight_line(
     # Phase 2: all points are valid, so the joint solutions cannot fail on reach.
     joints = np.array([workspace.model.ik(float(x), float(y)) for x, y in points], dtype=float)
     return Trajectory(points_xy=points, joints_deg=joints, margins_deg=margins)
+
+
+@dataclass(frozen=True)
+class JointLimitViolation:
+    """The first point of a joint-space path that is outside the soft limits (``motion.joint_limits``)."""
+
+    index: int  # index of the point along the path (0 = start)
+    joint: str  # "alpha" or "beta"
+    angle_deg: float
+    low_deg: float
+    high_deg: float
+
+    @property
+    def reason(self) -> str:
+        return f"{self.joint} = {self.angle_deg:.3f} deg is outside the joint soft limits {self.low_deg:g}..{self.high_deg:g}"
+
+    def __str__(self) -> str:
+        return f"point {self.index}: {self.reason}"
+
+
+def first_joint_limit_violation(joints_deg: np.ndarray, limits: JointLimitsConfig | None) -> JointLimitViolation | None:
+    """The first point of an (N, 2) array of (alpha, beta) in degrees that is outside ``limits``, or None.
+
+    The limits are inclusive, as the firmware's are (SPEC 5.2, check 2). A value that is not a number is outside. ``None``, or
+    limits that are not configured (null in settings.yaml), check nothing: the firmware does not either.
+    """
+    if limits is None or not limits.configured:
+        return None
+    joints = np.asarray(joints_deg, dtype=float).reshape(-1, 2)
+    alpha, beta = joints[:, 0], joints[:, 1]
+    alpha_ok = (alpha >= limits.alpha_min_deg) & (alpha <= limits.alpha_max_deg)  # NaN compares False: it is outside
+    beta_ok = (beta >= limits.beta_min_deg) & (beta <= limits.beta_max_deg)
+    bad = np.flatnonzero(~(alpha_ok & beta_ok))
+    if bad.size == 0:
+        return None
+    index = int(bad[0])
+    if not alpha_ok[index]:
+        return JointLimitViolation(index, "alpha", float(alpha[index]), limits.alpha_min_deg, limits.alpha_max_deg)  # type: ignore[arg-type]
+    return JointLimitViolation(index, "beta", float(beta[index]), limits.beta_min_deg, limits.beta_max_deg)  # type: ignore[arg-type]

@@ -6,6 +6,8 @@ What it does
   point, ``WAIT`` to drain the motion queue before every Z move and every ``GRIP``, ``ZDOWN`` /
   ``ZUP`` with their ``done``, ``GRIP`` with a settle time. The plan checks itself: MOVE only with Z
   at TOP, GRIP only with Z at BOTTOM, Z never moves while MOVEs are still queued.
+* Refuses a chain with a point outside the joint soft limits before it sends anything (:meth:`RobotCommander._check_joint_limits`):
+  the firmware would answer ``error:2`` to that MOVE, with the arm already half way through the chain.
 * Sends the commands through the :class:`SerialLink`, waits for every ``ok`` and for every ``done``, and stops at
   the first problem (MOVEs one at a time, see below).
 * Sends ``PING`` periodically in its own thread, bypassing the in-flight window so the heartbeat can
@@ -88,7 +90,8 @@ from desktop_app.hardware.serial_link import (
     SerialLink,
     Unsolicited,
 )
-from desktop_app.utils.settings import ConfigError, Settings, get_settings, to_seconds
+from desktop_app.kinematics.trajectory import first_joint_limit_violation
+from desktop_app.utils.settings import ConfigError, JointLimitsConfig, Settings, get_settings, to_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +144,10 @@ class OperationAbortedError(CommanderError):
 
     Not an alarm: DISABLE is a command, so the FSM is not told. The Commander is no longer homed.
     """
+
+
+class JointLimitError(CommanderError):
+    """A point of the chain is outside the joint soft limits. Raised before the first command of the chain is sent."""
 
 
 class PlanError(CommanderError):
@@ -375,7 +382,9 @@ class RobotCommander:
         settings: CommanderSettings,
         bus: Optional[EventBus] = None,
         clock: Callable[[], float] = time.monotonic,
+        joint_limits: Optional[JointLimitsConfig] = None,
     ) -> None:
+        self._joint_limits = joint_limits if joint_limits is not None else get_settings().motion.joint_limits
         self._clock = clock  # every deadline and the heartbeat schedule read it; tests inject a manual clock
         shared = get_settings()
         self._join_timeout_s = to_seconds(shared.timeouts.thread_join_ms)  # how long stop() waits for the PING thread
@@ -520,13 +529,38 @@ class RobotCommander:
         """
         self._guard_chain("the pick-and-place chain")
         plan = build_plan(chain, self._settings)
+        self._check_joint_limits(chain.steps, f"chain {chain.move_uci}")
         self._run(plan, chain_start_joints(chain), f"chain {chain.move_uci}")
 
     def park(self, chain: MoveChain) -> None:
         """Return the arm to the park position (FSM state VERIFY). Guarded like a chain."""
         self._guard_chain("the park leg")
         plan = build_park_plan(chain, self._settings)
+        self._check_joint_limits((chain.park_leg,), f"park after {chain.move_uci}")
         self._run(plan, park_start_joints(chain), f"park after {chain.move_uci}", accelerate=False)
+
+    def _check_joint_limits(self, steps: tuple[Step, ...], label: str) -> None:
+        """Every point of every leg against the joint soft limits, BEFORE the first command is sent.
+
+        The firmware answers a MOVE outside ``motion.joint_limits`` with ``error:2``. Found out at the MOVE, the arm has already
+        carried out everything before it and the chain stops half way. So a chain with a point outside is refused here, with
+        nothing sent and nothing changed (no alarm, the homing stays). The first point of a leg is checked too, although it is
+        never sent: it is where the previous leg ends, and the start check compares the arm with it.
+
+        Raises:
+            JointLimitError: a point is outside the limits. Not raised while the limits are not configured (null).
+        """
+        for step in steps:
+            if not isinstance(step, MoveStep):
+                continue
+            violation = first_joint_limit_violation(step.trajectory.joints_deg, self._joint_limits)
+            if violation is not None:
+                message = (
+                    f"{label}: the MOVE to {step.target} (point {violation.index} of {len(step.trajectory)}) needs "
+                    f"{violation.reason}; nothing was sent"
+                )
+                logger.error("%s", message)
+                raise JointLimitError(message)
 
     def home(self) -> None:
         """Homing (FSM state HOMING): RESET first when an alarm is latched, then HOME and its ``done``.

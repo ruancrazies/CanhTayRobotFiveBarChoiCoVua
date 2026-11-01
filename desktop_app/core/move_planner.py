@@ -6,8 +6,9 @@ The planner turns one legal engine move into a :class:`MoveChain`: an ordered li
 (phase 3) will translate the steps into protocol commands.
 
 Every pick/drop point and every point of every straight-line leg is checked through
-``Workspace.check_point`` (reach and mu >= margin) BEFORE the chain is returned. The planner
-never calls raw ``ik``. A bad point, an exhausted zone or a missing [TO CONFIRM] value raises
+``Workspace.check_point`` (reach and mu >= margin) BEFORE the chain is returned, and its joint angles
+against the joint soft limits (``motion.joint_limits``: the firmware would answer ``error:2`` in the middle
+of the chain). The planner never calls raw ``ik``. A bad point, an exhausted zone or a missing [TO CONFIRM] value raises
 :class:`MovePlanError`, and no chain exists. The planner never changes GameState or the
 inventory: it is a pure function of (board, move, inventory).
 
@@ -49,8 +50,8 @@ import chess
 from desktop_app.core.game_state import MoveRecord, MoveSource
 from desktop_app.kinematics.dimension import BoardGeometry, Workspace, Zones
 from desktop_app.kinematics.five_bar import KinematicsError, Point
-from desktop_app.kinematics.trajectory import Trajectory, straight_line
-from desktop_app.utils.settings import Settings, get_settings
+from desktop_app.kinematics.trajectory import Trajectory, first_joint_limit_violation, straight_line
+from desktop_app.utils.settings import JointLimitsConfig, Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +372,9 @@ class MovePlanner:
         *,
         reserve_pieces: Optional[Sequence[Union[chess.PieceType, ReserveSlot]]] = None,
         ds: Optional[float] = None,
+        joint_limits: Optional[JointLimitsConfig] = None,
     ) -> None:
+        self._joint_limits = joint_limits if joint_limits is not None else get_settings().motion.joint_limits
         self._workspace = workspace
         self._geometry = geometry
         self._zones = zones
@@ -480,14 +483,25 @@ class MovePlanner:
     def _check(self, location: Location) -> None:
         try:
             self._workspace.check_point(*location.xy)
+            point = straight_line(self._workspace, location.xy, location.xy, self._ds)  # one point, with its joint angles
         except KinematicsError as exc:
             raise MovePlanError(f"{location} at ({location.xy[0]:g}, {location.xy[1]:g}) is not usable: {exc}") from exc
+        violation = first_joint_limit_violation(point.joints_deg, self._joint_limits)
+        if violation is not None:
+            raise MovePlanError(f"{location} at ({location.xy[0]:g}, {location.xy[1]:g}) is not usable: {violation.reason}")
 
     def _leg(self, start: Location, end: Location) -> MoveStep:
         try:
             trajectory = straight_line(self._workspace, start.xy, end.xy, self._ds)
         except KinematicsError as exc:
             raise MovePlanError(f"the path {start} -> {end} is not usable: {exc}") from exc
+        # A straight line in the plane is a curve in joint space: it can leave the limits between two points that are inside.
+        violation = first_joint_limit_violation(trajectory.joints_deg, self._joint_limits)
+        if violation is not None:
+            raise MovePlanError(
+                f"the path {start} -> {end} is not usable: point {violation.index} of {len(trajectory)}, "
+                f"{violation.reason}"
+            )
         return MoveStep(target=end, trajectory=trajectory)
 
     def _square(self, square: chess.Square) -> Location:

@@ -305,6 +305,7 @@ def build_stack(
     start_commander: bool = True,
     transport_wrapper: Optional[Callable[[LoopbackTransport], Transport]] = None,
     clock: Optional[Callable[[], float]] = None,
+    commander_kwargs: Optional[dict[str, Any]] = None,
 ) -> Stack:
     fen, _human, _engine = SCENARIOS[scenario]
     bus = EventBus()
@@ -320,6 +321,7 @@ def build_stack(
     link = SerialLink(transport, link_settings or LinkSettings(max_in_flight=3, read_poll_s=0.005))
     link.start()
     extra: dict[str, Any] = {} if clock is None else {"clock": clock}
+    extra.update(commander_kwargs or {})
     commander = RobotCommander(link, planner, commander_settings(**(settings_overrides or {})), bus, **extra)
 
     reserve = {

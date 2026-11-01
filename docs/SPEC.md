@@ -172,6 +172,7 @@ Line-based text, G-code style, each command ends with a newline. Format: `NAME K
 
 - Send MOVE commands one at a time. ok means queued and returns immediately, so a window of unacknowledged commands cannot bound the ESP32 queue. On error:3 retry the same MOVE after a short delay and give up after a timeout. Pipelining may return in phase 4 once the real queue depth is known.
 - Send PING periodically. If the ESP32 misses heartbeats beyond the threshold it stops safely (section 10).
+- **Check the joint limits before the first command of a chain.** The firmware answers a MOVE outside `motion.joint_limits` with `error:2`, and by then the arm has carried out every command before it. So the Move Planner refuses a chain with any point outside the limits (no chain exists), and the Robot Commander checks every point of every leg of the chain, the first point of a leg included, before it sends anything, WAIT and POS too. A chain refused this way is a `JointLimitError`: nothing was sent, no alarm is raised and the homing stays. With the limits null in settings.yaml nothing is checked, as in the firmware.
 - After any alarm (ESTOP, LIMIT_Z, Z_TIMEOUT, SENSOR_FAULT, STEP_LOSS, HB_TIMEOUT), homing is mandatory.
 - After DISABLE, homing is mandatory too, because DISABLE clears the homed flag in the firmware (section 5.1).
 - HOME never enables the drivers. Before a HOME that moves the joints the PC sends ENABLE (after RESET when an alarm is latched); without it HOME is `error:6`.
@@ -217,7 +218,7 @@ Steps:   N = 200·f·i·(angle − angle0) / 360
 
 - The gripper path is a straight line from source to target, split into segments no longer than Δs (configurable, default 2 mm). Solve IK at each point and send `MOVE`; both joints finish together.
 - **First version:** send plain MOVE commands at a fixed speed F, then measure straightness and vibration on the hardware. Only if needed upgrade to a trapezoidal velocity profile over the whole path (firmware uses FastAccelStepper low-level addQueueEntry), or send time-uniform joint points.
-- Every trajectory point is checked for workspace and singularity. On any violation, report an error **before sending any command**.
+- Every trajectory point is checked for workspace and singularity, and its joint angles for the joint soft limits (`motion.joint_limits`; the limits are inclusive). On any violation, report an error **before sending any command**. A straight line in the plane is a curve in joint space, so the check covers every point, not only the end points of a leg: a leg can leave the limits between two points that are inside.
 
 ### 6.4 Pick-and-place sequence
 

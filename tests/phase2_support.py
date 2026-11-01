@@ -17,7 +17,7 @@ from desktop_app.core.game_state import GameState, MoveSource
 from desktop_app.core.move_planner import GraspProfiles, MovePlanner
 from desktop_app.kinematics.dimension import BoardGeometry, Workspace, Zones
 from desktop_app.kinematics.five_bar import FiveBarKinematics
-from desktop_app.utils.settings import get_settings
+from desktop_app.utils.settings import JointLimitsConfig, get_settings
 
 # The capture, reserve and park layout and the singularity margin of config/settings.yaml, as test fixtures.
 CAPTURE_SLOTS = get_settings().layout.capture_slots.slots()
@@ -150,6 +150,7 @@ def make_planner(
     workspace: Optional[Workspace] = None,
     park: bool = True,
     zones_placeholder: bool = True,
+    joint_limits: Optional[JointLimitsConfig] = None,
 ) -> MovePlanner:
     reserve_slots = len(reserve_pieces) if reserve_pieces else None
     return MovePlanner(
@@ -158,6 +159,7 @@ def make_planner(
         make_zones(capture_slots, reserve_slots, park, is_placeholder=zones_placeholder),
         GraspProfiles.from_dict(TEST_GRASP),
         reserve_pieces=reserve_pieces,
+        joint_limits=joint_limits,
     )
 
 
