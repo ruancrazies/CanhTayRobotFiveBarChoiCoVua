@@ -113,10 +113,10 @@ constexpr bool kJoint2DirHighCountsUp = true;
 // ---- Motion limits (0 = not decided) ---------------------------------------------------------
 // motion.max_accel_deg_s2: maximum joint acceleration (SPEC 13); an ACCEL with a larger S is error:2; it is also the acceleration used before the first ACCEL; null = not decided (every MOVE and ACCEL is then error:2)
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kMaxAccelDegPerS2 = 60.0f;
+constexpr double kMaxAccelDegPerS2 = 60.0;
 // motion.max_speed_deg_s: maximum joint speed (SPEC 13); a MOVE with a larger F is error:2; null = not decided (every MOVE is then error:2)
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kMaxSpeedDegPerS = 30.0f;
+constexpr double kMaxSpeedDegPerS = 30.0;
 // motion.direction_change_delay_us: delay after a direction change, because the TB6600 DIR opto is slow (SPEC 10.2); null = not decided
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint16_t kDirectionChangeDelayUs = 20;
@@ -125,16 +125,16 @@ constexpr uint16_t kDirectionChangeDelayUs = 20;
 constexpr float kStepLossThresholdDeg = 3.0f;
 // motion.joint_limits.alpha_min_deg: soft limit of joint alpha, low end; null = not known (all four limits are set together or not at all)
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kJointAlphaMinDeg = 60.0f;
+constexpr double kJointAlphaMinDeg = 77.0;
 // motion.joint_limits.alpha_max_deg: soft limit of joint alpha, high end
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kJointAlphaMaxDeg = 200.0f;
+constexpr double kJointAlphaMaxDeg = 211.8;
 // motion.joint_limits.beta_min_deg: soft limit of joint beta, low end
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kJointBetaMinDeg = -20.0f;
+constexpr double kJointBetaMinDeg = -19.3;
 // motion.joint_limits.beta_max_deg: soft limit of joint beta, high end
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
-constexpr float kJointBetaMaxDeg = 115.0f;
+constexpr double kJointBetaMaxDeg = 122.4;
 // true when all four joint limits are set; false means no joint limit is known.
 constexpr bool kJointLimitsConfigured = true;
 // motion.bench_move_without_homing: BENCH ONLY. true lets MOVE run without homing (only the homed part of check 4 of SPEC 5.2 is skipped; the Z-at-TOP part applies from stage 4b-2). Use it to turn a joint by hand-sized steps before homing exists. false (the default) is the SPEC behaviour.

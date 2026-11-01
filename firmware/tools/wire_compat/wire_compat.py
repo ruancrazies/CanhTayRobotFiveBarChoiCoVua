@@ -86,11 +86,11 @@ STUBS_IN_THE_FIRMWARE: frozenset[str] = frozenset()  # every command that is acc
 # model below applies it by hand, and tests/test_wire_compat.py compares it with CHECK_ORDER.
 OWNER_CHECK_ORDER = (1, 2, 5, 6, 4, 3)
 
-# A MOVE that is inside the soft limits (settings.yaml motion.joint_limits: alpha 60..200, beta -20..115) and not
+# A MOVE that is inside the soft limits (settings.yaml motion.joint_limits: alpha 77..211.8, beta -19.3..122.4) and not
 # above the speed ceiling (30 deg/s). 90 and 45 degrees are 800 and 400 whole steps (3200 steps per turn).
 MOVE_LINE = "MOVE A=90 B=45 F=20"
 # Lines of check 2 beyond the decoder (SPEC 5.2): well-formed, but outside what the robot allows.
-OUT_OF_RANGE_LINES = ("MOVE A=1 B=45 F=20", "MOVE A=90 B=45 F=31", "MOVE A=90 B=116 F=20", "ACCEL S=61")
+OUT_OF_RANGE_LINES = ("MOVE A=1 B=45 F=20", "MOVE A=90 B=45 F=31", "MOVE A=90 B=122.5 F=20", "ACCEL S=61")
 # Well-formed lines of the commands the model only gates (MOVE and every form of HOME).
 GATED_LINES = frozenset({MOVE_LINE, "HOME", "HOME Z", "HOME AB", "HOME Z AB"})
 # Lines that are valid for the parser and that the model answers only through the gates.
@@ -422,10 +422,10 @@ def bench_scripts(queue_depth: int) -> list[BenchScript]:
         ("ESTOP and DISABLE: error:5 comes before error:6", ("ESTOP", "DISABLE", MOVE_LINE), (("!alarm:ESTOP",), BENCH_OK, ("error:5",))),
         ("check 2 (outside a joint limit) comes before error:5", ("ESTOP", "MOVE A=1 B=45 F=20"), (("!alarm:ESTOP",), ("error:2",))),
         ("check 2 (above the speed ceiling) comes before error:6", ("DISABLE", "MOVE A=90 B=45 F=31"), (BENCH_OK, ("error:2",))),
-        ("check 2 (beta above its limit)", ("MOVE A=90 B=116 F=20",), (("error:2",),)),
+        ("check 2 (beta above its limit)", ("MOVE A=90 B=122.5 F=20",), (("error:2",),)),
         ("the limits and the ceilings are inclusive",
-         ("MOVE A=60 B=-20 F=30", FINISH, "MOVE A=200 B=115 F=20", FINISH, "POS"),
-         (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=200 B=115 NA=1778 NB=1022 Z=TOP", "ok"))),
+         ("MOVE A=77 B=-19.3 F=30", FINISH, "MOVE A=211.8 B=122.4 F=20", FINISH, "POS"),
+         (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=211.8 B=122.4 NA=1883 NB=1088 Z=TOP", "ok"))),
         ("ACCEL above the ceiling is error:2, at the ceiling ok",
          ("ACCEL S=61", "ACCEL S=60", MOVE_LINE, FINISH, "POS"),
          (("error:2",), BENCH_OK, BENCH_OK, BENCH_NOTHING, POS_AT_MOVE_LINE)),
@@ -448,8 +448,8 @@ def bench_scripts(queue_depth: int) -> list[BenchScript]:
          (BOTH_SWITCHES, MOVE_LINE, CLEAR_SWITCHES, "RESET", MOVE_LINE),
          (("!alarm:LIMIT_Z",), ("error:5",), BENCH_NOTHING, BENCH_OK, BENCH_OK)),
         ("a second MOVE starts from where the first arrived",
-         (MOVE_LINE, FINISH, "MOVE A=60 B=-20 F=20", FINISH, "POS"),
-         (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=60 B=-20 NA=533 NB=-178 Z=TOP", "ok"))),
+         (MOVE_LINE, FINISH, "MOVE A=80 B=-10 F=20", FINISH, "POS"),
+         (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=80 B=-10 NA=711 NB=-89 Z=TOP", "ok"))),
     ]
 
 

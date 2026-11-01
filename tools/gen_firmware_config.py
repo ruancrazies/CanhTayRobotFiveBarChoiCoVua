@@ -38,7 +38,7 @@ class Constant:
     """One ``constexpr`` of a generated header and the settings key it comes from."""
 
     name: str
-    ctype: str  # uint8_t, uint16_t, uint32_t, float, bool, string
+    ctype: str  # uint8_t, uint16_t, uint32_t, float, double, bool, string
     key: str  # dotted settings key
     kind: str = "number"  # number, level (HIGH -> true, LOW -> false), hex, string
     when_null: Optional[float] = None  # the value written when the key is null (0 = "not decided")
@@ -154,14 +154,14 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
     (
         "Motion limits (0 = not decided)",
         (
-            Constant("kMaxAccelDegPerS2", "float", "motion.max_accel_deg_s2", when_null=0),
-            Constant("kMaxSpeedDegPerS", "float", "motion.max_speed_deg_s", when_null=0),
+            Constant("kMaxAccelDegPerS2", "double", "motion.max_accel_deg_s2", when_null=0),
+            Constant("kMaxSpeedDegPerS", "double", "motion.max_speed_deg_s", when_null=0),
             Constant("kDirectionChangeDelayUs", "uint16_t", "motion.direction_change_delay_us", when_null=0),
             Constant("kStepLossThresholdDeg", "float", "motion.step_loss_threshold_deg"),
-            Constant("kJointAlphaMinDeg", "float", "motion.joint_limits.alpha_min_deg", when_null=0),
-            Constant("kJointAlphaMaxDeg", "float", "motion.joint_limits.alpha_max_deg", when_null=0),
-            Constant("kJointBetaMinDeg", "float", "motion.joint_limits.beta_min_deg", when_null=0),
-            Constant("kJointBetaMaxDeg", "float", "motion.joint_limits.beta_max_deg", when_null=0),
+            Constant("kJointAlphaMinDeg", "double", "motion.joint_limits.alpha_min_deg", when_null=0),
+            Constant("kJointAlphaMaxDeg", "double", "motion.joint_limits.alpha_max_deg", when_null=0),
+            Constant("kJointBetaMinDeg", "double", "motion.joint_limits.beta_min_deg", when_null=0),
+            Constant("kJointBetaMaxDeg", "double", "motion.joint_limits.beta_max_deg", when_null=0),
             Constant("kBenchMoveWithoutHoming", "bool", "motion.bench_move_without_homing"),
         ),
     ),
@@ -185,11 +185,11 @@ def firmware_constants() -> dict[str, str]:
     return found
 
 
-def _float_literal(value: float) -> str:
+def _float_literal(value: float, suffix: str = "f") -> str:
     text = repr(float(value))
     if "." not in text and "e" not in text and "n" not in text:
         text += ".0"
-    return text + "f"
+    return text + suffix
 
 
 def _render_value(constant: Constant, value: Any) -> str:
@@ -203,6 +203,8 @@ def _render_value(constant: Constant, value: Any) -> str:
         return f"0x{int(value):02X}"
     if constant.ctype == "float":
         return _float_literal(value)
+    if constant.ctype == "double":  # a value the firmware compares with a double read from the wire: no float rounding
+        return _float_literal(value, "")
     if constant.ctype == "bool":
         return "true" if value else "false"
     number = int(value)

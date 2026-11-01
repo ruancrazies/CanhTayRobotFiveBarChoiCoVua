@@ -229,7 +229,7 @@ def test_stage_4b1_assumed_values_are_set_and_stay_assumed(cfg: Settings) -> Non
     # The values the owner chose for the bench (conservative; none is measured yet), all listed in `assumed`.
     assert (cfg.motion.max_speed_deg_s, cfg.motion.max_accel_deg_s2, cfg.motion.direction_change_delay_us) == (30.0, 60.0, 20)
     limits = cfg.motion.joint_limits
-    assert (limits.alpha_min_deg, limits.alpha_max_deg, limits.beta_min_deg, limits.beta_max_deg) == (60.0, 200.0, -20.0, 115.0)
+    assert (limits.alpha_min_deg, limits.alpha_max_deg, limits.beta_min_deg, limits.beta_max_deg) == (77.0, 211.8, -19.3, 122.4)
     z = cfg.electrical.z_axis
     assert (z.full_travel_ms, z.timeout_factor, z.pwm_frequency_hz) == (5000, 1.5, 10000)
     assert (z.duty_start_percent, z.duty_peak_percent, z.duty_ramp_ms) == (40, 70, 500)

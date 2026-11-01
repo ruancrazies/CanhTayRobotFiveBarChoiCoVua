@@ -163,7 +163,7 @@ New in this step: `MOVE`, `ACCEL`, `WAIT` and `POS` work, and both joints are dr
 the 24 V switch. `MOVE` is `error:4` until the arm is homed and `HOME` does not exist yet, so for this bench test only:
 in `config/settings.yaml` set `motion.bench_move_without_homing: true`, run `python -m tools.gen_all`, build and
 flash. **Set it back to `false` afterwards.** Step counting starts at 0 at power-up, and 0 is angle 0: the soft
-limits (alpha 60 to 200, beta -20 to 115) are checked on the angle you type, not on where the arm really is, so on
+limits (alpha 77 to 211.8, beta -19.3 to 122.4) are checked on the angle you type, not on where the arm really is, so on
 the bench a `MOVE` can drive a joint into its mechanical stop. Start with small distances.
 
 Limits used below (all `config/settings.yaml`, all assumed until you confirm them): speed at most 30 deg/s,
@@ -181,9 +181,9 @@ Type each line, press Enter.
 | `ENABLE`, then `MOVE A=90 B=45 F=20` | `ok`, `ok` | both shafts turn and **arrive together** (A: 800 steps, B: 400 steps at 8.889/deg); listen for stalls and missed steps |
 | `WAIT` (while it moves) | `ok`, then `done` when the motion has ended | `done` comes after the shafts stop, not before |
 | `POS` (after it arrived) | `POS A=90 B=45 SA=0 SB=0 NA=800 NB=400 Z=TOP`, `ok` | NA and NB are the steps issued |
-| `MOVE A=60 B=-20 F=20` | `ok` | the way back; `POS` then says `A=60 B=-20 ... NA=533 NB=-178` |
+| `MOVE A=80 B=-10 F=20` | `ok` | the way back; `POS` then says `A=80 B=-10 ... NA=711 NB=-89` |
 | `MOVE A=90 B=45 F=31` | `error:2` | above the speed ceiling; nothing moves |
-| `MOVE A=59 B=45 F=20`, `MOVE A=90 B=116 F=20` | `error:2` each | outside the joint soft limits; nothing moves |
+| `MOVE A=76 B=45 F=20`, `MOVE A=90 B=123 F=20` | `error:2` each | outside the joint soft limits; nothing moves |
 | `ACCEL S=61` then `ACCEL S=30` | `error:2`, `ok` | a slower `MOVE` after `ACCEL S=30` should ramp up and down more gently |
 | `MOVE A=1` | `error:2` | missing parameter |
 | nine `MOVE`s in a row with `F=1` (alternate `A=90` and `A=100`; queue depth 8, the running one counts) | `ok` for the first 8, `error:3` for the 9th | the 9th is not queued; finish with `ESTOP`, `RESET` |

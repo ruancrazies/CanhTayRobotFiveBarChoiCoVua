@@ -291,15 +291,19 @@ motion:
   trajectory_step_mm: 2.0
   # smallest singularity margin mu allowed at every pick point and trajectory point (SPEC 6.2)
   singularity_margin_deg: 15.0
+  # Soft limits (still assumed: the mechanical range is not measured). Derived from the exact joint angles of the 64 squares, the
+  # 15 capture slots, the 4 reserve slots and the park position (python -m tests.joint_range_support): they need alpha 82.03 to
+  # 206.74 and beta -14.27 to 117.40, and each limit sits 5 degrees outside that, rounded outward to 0.1. A test fails when a
+  # place or a straight leg between two places leaves them, so re-derive them when the layout or the geometry changes.
   joint_limits:
     # soft limit of joint alpha, low end; null = not known (all four limits are set together or not at all)
-    alpha_min_deg: 60.0
+    alpha_min_deg: 77.0
     # soft limit of joint alpha, high end
-    alpha_max_deg: 200.0
+    alpha_max_deg: 211.8
     # soft limit of joint beta, low end
-    beta_min_deg: -20.0
+    beta_min_deg: -19.3
     # soft limit of joint beta, high end
-    beta_max_deg: 115.0
+    beta_max_deg: 122.4
   # BENCH ONLY. true lets MOVE run without homing (only the homed part of check 4 of SPEC 5.2 is skipped; the Z-at-TOP part applies from stage 4b-2).
   # Use it to turn a joint by hand-sized steps before homing exists. false (the default) is the SPEC behaviour.
   bench_move_without_homing: false

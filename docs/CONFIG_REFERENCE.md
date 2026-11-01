@@ -141,10 +141,10 @@ written next to it in the file.
 | `motion.step_loss_threshold_deg` | `3.0` | deg | yes | `kStepLossThresholdDeg` | lost-step threshold, "start at 3 degrees" (SPEC 13) |
 | `motion.trajectory_step_mm` | `2.0` | mm |  |  | longest segment of a straight-line trajectory (SPEC 6.3: default 2 mm) |
 | `motion.singularity_margin_deg` | `15.0` | deg |  |  | smallest singularity margin mu allowed at every pick point and trajectory point (SPEC 6.2) |
-| `motion.joint_limits.alpha_min_deg` | `60.0` | deg | yes | `kJointAlphaMinDeg` | soft limit of joint alpha, low end; null = not known (all four limits are set together or not at all) |
-| `motion.joint_limits.alpha_max_deg` | `200.0` | deg | yes | `kJointAlphaMaxDeg` | soft limit of joint alpha, high end |
-| `motion.joint_limits.beta_min_deg` | `-20.0` | deg | yes | `kJointBetaMinDeg` | soft limit of joint beta, low end |
-| `motion.joint_limits.beta_max_deg` | `115.0` | deg | yes | `kJointBetaMaxDeg` | soft limit of joint beta, high end |
+| `motion.joint_limits.alpha_min_deg` | `77.0` | deg | yes | `kJointAlphaMinDeg` | soft limit of joint alpha, low end; null = not known (all four limits are set together or not at all) |
+| `motion.joint_limits.alpha_max_deg` | `211.8` | deg | yes | `kJointAlphaMaxDeg` | soft limit of joint alpha, high end |
+| `motion.joint_limits.beta_min_deg` | `-19.3` | deg | yes | `kJointBetaMinDeg` | soft limit of joint beta, low end |
+| `motion.joint_limits.beta_max_deg` | `122.4` | deg | yes | `kJointBetaMaxDeg` | soft limit of joint beta, high end |
 | `motion.bench_move_without_homing` | `false` |  |  | `kBenchMoveWithoutHoming` | BENCH ONLY. true lets MOVE run without homing (only the homed part of check 4 of SPEC 5.2 is skipped; the Z-at-TOP part applies from stage 4b-2). Use it to turn a joint by hand-sized steps before homing exists. false (the default) is the SPEC behaviour. |
 
 ## firmware

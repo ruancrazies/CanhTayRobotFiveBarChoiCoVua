@@ -42,7 +42,7 @@ def _send(bench: Bench, line: str) -> list[str]:
 
 def test_the_settings_carry_the_assumed_s1_values() -> None:
     assert (MOTION.max_speed_deg_s, MOTION.max_accel_deg_s2, MOTION.direction_change_delay_us) == (30.0, 60.0, 20)
-    assert (LIMITS.alpha_min_deg, LIMITS.alpha_max_deg, LIMITS.beta_min_deg, LIMITS.beta_max_deg) == (60.0, 200.0, -20.0, 115.0)
+    assert (LIMITS.alpha_min_deg, LIMITS.alpha_max_deg, LIMITS.beta_min_deg, LIMITS.beta_max_deg) == (77.0, 211.8, -19.3, 122.4)
     assert MOTION.bench_move_without_homing is False  # the bench setting is off by default
     for key in ("motion.max_speed_deg_s", "motion.max_accel_deg_s2", "motion.joint_limits.alpha_min_deg"):
         assert key in SETTINGS.assumed, key  # still to be confirmed by the owner
