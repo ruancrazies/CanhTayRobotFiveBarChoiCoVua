@@ -72,7 +72,7 @@ struct FakeHardware : chessbot::HardwareOps {
   }
 };
 
-// 5000 ms full travel, timeout 7500 ms, 8 ms debounce, duty 40 -> 70 over 500 ms, 40 after 4000 ms.
+// 5000 ms full travel, timeout 7500 ms, 8 ms debounce, duty 40 -> 70 over 500 ms, 40 after 4000 ms, 100 ms to settle before a reversal.
 ZConfig z_config(uint32_t full_travel_ms = 5000) {
   ZConfig config;
   config.full_travel_ms = full_travel_ms;
@@ -83,6 +83,7 @@ ZConfig z_config(uint32_t full_travel_ms = 5000) {
   config.duty_ramp_ms = 500;
   config.duty_eased_percent = 40;
   config.ease_after_travel_percent = 80;
+  config.reverse_settle_ms = 100;
   return config;
 }
 
@@ -233,23 +234,94 @@ void test_a_z_move_is_not_refused_when_the_arm_is_not_homed() {
   expect(bench.send("ZDOWN"), {"ok"}, "ZDOWN");  // Z moves are what homing itself is made of
 }
 
-void test_a_new_z_move_replaces_the_running_one() {
-  Bench bench;
-  bench.send("ZDOWN");
-  bench.hardware.top = false;
-  bench.run(1000);
-  expect(bench.send("ZUP"), {"ok"}, "ZUP replaces ZDOWN");
-  TEST_ASSERT_EQUAL_STRING("raise:40", bench.hardware.last_z().c_str());  // the ramp starts again
-  bench.hardware.top = true;
-  expect(bench.run(20), {"done"}, "only the ZUP is reported");
-}
-
 void test_zdown_replaced_by_zup_while_still_on_the_top_switch_just_brakes() {
   Bench bench;
   bench.send("ZDOWN");
   bench.run(5);  // the carriage has not left the top switch yet
   expect(bench.send("ZUP"), {"ok", "done"}, "ZUP");
   TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());
+}
+
+void test_zup_while_z_lowers_brakes_then_raises_after_the_settling_time() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  expect(bench.send("ZUP"), {"ok"}, "ZUP against the running ZDOWN");
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());  // braked at once, not reversed
+  TEST_ASSERT_TRUE(bench.run(99).empty());
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());  // 99 ms: still no drive
+  TEST_ASSERT_TRUE(bench.run(1).empty());
+  TEST_ASSERT_EQUAL_STRING("raise:40", bench.hardware.last_z().c_str());   // 100 ms: the ramp starts
+  bench.travel_to_top();
+  expect(bench.run(20), {"done"}, "only the ZUP is reported");
+}
+
+void test_zdown_while_z_raises_brakes_then_lowers_after_the_settling_time() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.travel_to_bottom();
+  bench.run(20);
+  bench.send("ZUP");
+  bench.hardware.bottom = false;
+  bench.run(1000);
+  expect(bench.send("ZDOWN"), {"ok"}, "ZDOWN against the running ZUP");
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());
+  bench.run(99);
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());
+  bench.run(1);
+  TEST_ASSERT_EQUAL_STRING("lower:40", bench.hardware.last_z().c_str());
+}
+
+void test_a_command_in_the_direction_z_moves_is_ok_and_drives_nothing_new() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  const size_t before = bench.hardware.events.size();
+  expect(bench.send("ZDOWN"), {"ok"}, "ZDOWN again");
+  TEST_ASSERT_EQUAL_UINT32(before, bench.hardware.events.size());  // no pin write: the motor was not restarted
+  TEST_ASSERT_EQUAL_STRING("lower:70", bench.hardware.last_z().c_str());  // and the ramp was not started again
+  bench.hardware.bottom = true;
+  expect(bench.run(20), {"done"}, "a single done");
+  TEST_ASSERT_TRUE(bench.run(10000).empty());
+}
+
+void test_zstop_during_the_settling_time_cancels_the_reversal() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.send("ZUP");
+  bench.run(50);
+  expect(bench.send("ZSTOP"), {"ok"}, "ZSTOP");
+  TEST_ASSERT_TRUE(bench.run(500).empty());  // no done, no alarm
+  TEST_ASSERT_EQUAL_INT(0, bench.hardware.count("raise:40"));  // the motor was never driven upward
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());
+}
+
+void test_an_estop_during_the_settling_time_cancels_the_reversal() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.send("ZUP");
+  bench.run(50);
+  expect(bench.send("ESTOP"), {"!alarm:ESTOP"}, "ESTOP");
+  TEST_ASSERT_TRUE(bench.run(500).empty());
+  TEST_ASSERT_EQUAL_INT(0, bench.hardware.count("raise:40"));
+}
+
+void test_a_heartbeat_timeout_during_the_settling_time_cancels_the_reversal() {
+  Bench bench;
+  bench.send("PING");  // arms the heartbeat
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.send("ZUP");
+  bench.processor.tick(bench.now + 5000);  // the PC went silent
+  bench.run(500);
+  TEST_ASSERT_EQUAL_INT(0, bench.hardware.count("raise:40"));
 }
 
 void test_an_unmeasured_travel_time_refuses_z_moves_with_error_2() {
@@ -462,8 +534,13 @@ int main(int, char**) {
   RUN_TEST(test_zup_at_top_and_zdown_at_bottom_are_ok_and_done_at_once_and_drive_nothing);
   RUN_TEST(test_z_needs_no_joint_driver);
   RUN_TEST(test_a_z_move_is_not_refused_when_the_arm_is_not_homed);
-  RUN_TEST(test_a_new_z_move_replaces_the_running_one);
   RUN_TEST(test_zdown_replaced_by_zup_while_still_on_the_top_switch_just_brakes);
+  RUN_TEST(test_zup_while_z_lowers_brakes_then_raises_after_the_settling_time);
+  RUN_TEST(test_zdown_while_z_raises_brakes_then_lowers_after_the_settling_time);
+  RUN_TEST(test_a_command_in_the_direction_z_moves_is_ok_and_drives_nothing_new);
+  RUN_TEST(test_zstop_during_the_settling_time_cancels_the_reversal);
+  RUN_TEST(test_an_estop_during_the_settling_time_cancels_the_reversal);
+  RUN_TEST(test_a_heartbeat_timeout_during_the_settling_time_cancels_the_reversal);
   RUN_TEST(test_an_unmeasured_travel_time_refuses_z_moves_with_error_2);
   RUN_TEST(test_zstop_brakes_answers_ok_and_cancels_the_done);
   RUN_TEST(test_zstop_when_nothing_moves_still_brakes);

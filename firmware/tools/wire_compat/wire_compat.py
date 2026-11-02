@@ -28,7 +28,10 @@ The model's order is typed out here (OWNER_CHECK_ORDER) and compared with the de
   on, so a MOVE is accepted without HOME. They cover MOVE / WAIT / POS, the queue-full answer, the done of a WAIT and
   its cancellation by DISABLE and ESTOP, and the order of checks 2, 5, 6, 3. The motion is faked: the firmware side
   finishes the joints on the pseudo-line ``@finish``, the simulator side advances its clock by that line. Each
-  script has a typed-out expected transcript (the third witness for these scripts); the SA, SB and Z fields of POS
+  script has a typed-out expected transcript (the third witness for these scripts). Time-dependent Z behaviour (the settling
+  time of a reversal, stage 4b-1b) is observed with two more pseudo-lines: ``@advance`` lets 300 ms pass with nothing arriving,
+  and ``@zturning`` asks both sides whether the Z motor is being driven (the L298 told to raise or lower, not braked).
+  The SA, SB and Z fields of POS
   are not compared (no AS5600 and no limit switch exists in the firmware before stages 4b-4 and 4b-2).
 
 Known differences, asserted explicitly instead of ignored:
@@ -251,10 +254,13 @@ def run_firmware(binary: Path, scripts: Sequence[Sequence[str]], *, bench: bool 
 
 
 FINISH = "@finish"  # pseudo-line of the bench scripts: the joints and Z have arrived (see the module docstring)
+ADVANCE = "@advance"  # time runs on by 300 ms and nothing arrives: a Z move is in the middle of its travel
+ZTURNING = "@zturning"  # asks whether the Z motor is being driven: the reply is zturning=1 or zturning=0 (braked or off)
 Z_STALL = "@zstall"  # the Z carriage will not reach a switch: the next Z move times out
 BOTH_SWITCHES = "@both"  # both Z limit switches read actuated (LIMIT_Z)
 CLEAR_SWITCHES = "@clear"  # the carriage is back on the top switch alone
 FINISH_ADVANCE_S = 1000.0  # how far the simulator clock jumps for it; far beyond any MOVE of the scripts
+ADVANCE_S = 0.3  # how far it jumps for ADVANCE (a third of the 1 s Z travel of the simulator here)
 
 
 def run_simulator(scripts: Sequence[Sequence[str]], firmware_version: str, *, bench: bool = False) -> list[Transcript]:
@@ -274,8 +280,13 @@ def run_simulator(scripts: Sequence[Sequence[str]], firmware_version: str, *, be
         sim.open_link()
         steps: Transcript = []
         for line in script:
+            forced: Optional[tuple[str, ...]] = None
             if line == FINISH:
                 now[0] += FINISH_ADVANCE_S
+            elif line == ADVANCE:
+                now[0] += ADVANCE_S
+            elif line == ZTURNING:
+                forced = (f"zturning={int(sim.z_motor_turning)}",)
             elif line == Z_STALL:
                 sim.inject_z_stall()
             elif line == BOTH_SWITCHES:
@@ -289,7 +300,7 @@ def run_simulator(scripts: Sequence[Sequence[str]], firmware_version: str, *, be
                 raw = pair.pc.read(0.0)
             except ConnectionLost:
                 raw = b""
-            replies = tuple(part for part in raw.decode("ascii").split("\n") if part)
+            replies = forced if forced is not None else tuple(part for part in raw.decode("ascii").split("\n") if part)
             steps.append(Step(line, replies, sim.drivers_enabled, sim.estop, sim.homed))
         transcripts.append(steps)
     return transcripts
@@ -437,6 +448,22 @@ def bench_scripts(queue_depth: int) -> list[BenchScript]:
         ("MOVE needs Z at TOP (error:4 at BOTTOM, ok again at TOP), also with the bench setting",
          ("ZDOWN", FINISH, MOVE_LINE, "ZUP", FINISH, MOVE_LINE), (BENCH_OK, ("done",), ("error:4",), BENCH_OK, ("done",), BENCH_OK)),
         ("ZSTOP cancels the done of a Z move", ("ZDOWN", "ZSTOP", FINISH, "ZSTOP"), (BENCH_OK, BENCH_OK, BENCH_NOTHING, BENCH_OK)),
+        ("a ZUP against a running ZDOWN brakes Z and lets it settle before the motor reverses; one done, back at TOP",
+         ("ZDOWN", ADVANCE, ZTURNING, "ZUP", ZTURNING, ADVANCE, ZTURNING, FINISH, "POS"),
+         (BENCH_OK, BENCH_NOTHING, ("zturning=1",), BENCH_OK, ("zturning=0",), BENCH_NOTHING, ("zturning=1",), ("done",), POS_AT_ZERO)),
+        ("a ZDOWN against a running ZUP is the same, the other way round",
+         ("ZDOWN", FINISH, "ZUP", ADVANCE, "ZDOWN", ZTURNING, ADVANCE, ZTURNING, FINISH, "POS"),
+         (BENCH_OK, ("done",), BENCH_OK, BENCH_NOTHING, BENCH_OK, ("zturning=0",), BENCH_NOTHING, ("zturning=1",), ("done",),
+          ("POS A=0 B=0 NA=0 NB=0 Z=BOTTOM", "ok"))),
+        ("a ZDOWN while Z already lowers is ok, the motor keeps turning and there is one done",
+         ("ZDOWN", ADVANCE, "ZDOWN", ZTURNING, FINISH, "POS"),
+         (BENCH_OK, BENCH_NOTHING, BENCH_OK, ("zturning=1",), ("done",), ("POS A=0 B=0 NA=0 NB=0 Z=BOTTOM", "ok"))),
+        ("a ZSTOP while Z waits to reverse cancels the reversal: the motor never turns again and there is no done",
+         ("ZDOWN", ADVANCE, "ZUP", "ZSTOP", ADVANCE, ZTURNING, FINISH, "POS"),
+         (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_OK, BENCH_NOTHING, ("zturning=0",), BENCH_NOTHING, ("POS A=0 B=0 NA=0 NB=0 Z=MID", "ok"))),
+        ("an ESTOP while Z waits to reverse cancels it too",
+         ("ZDOWN", ADVANCE, "ZUP", "ESTOP", ADVANCE, ZTURNING, FINISH, "RESET"),
+         (BENCH_OK, BENCH_NOTHING, BENCH_OK, ("!alarm:ESTOP",), BENCH_NOTHING, ("zturning=0",), BENCH_NOTHING, BENCH_OK)),
         ("a Z move that never reaches a switch ends in !alarm:Z_TIMEOUT, and the device still answers",
          (Z_STALL, "ZDOWN", FINISH, "PING"), (BENCH_NOTHING, BENCH_OK, ("!alarm:Z_TIMEOUT",), BENCH_OK)),
         ("ESTOP cancels the done of a Z move", ("ZDOWN", "ESTOP", FINISH, "RESET"), (BENCH_OK, ("!alarm:ESTOP",), BENCH_NOTHING, BENCH_OK)),

@@ -138,6 +138,7 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
             Constant("kZDutyRampMs", "uint16_t", "electrical.z_axis.duty_ramp_ms"),
             Constant("kZDutyEasedPercent", "uint8_t", "electrical.z_axis.duty_eased_percent"),
             Constant("kZEaseAfterTravelPercent", "uint8_t", "electrical.z_axis.ease_after_travel_percent"),
+            Constant("kZReverseSettleMs", "uint16_t", "electrical.z_axis.reverse_settle_ms"),
         ),
     ),
     ("Inputs", (Constant("kDebounceMs", "uint8_t", "electrical.limit_switches.debounce_ms"),)),

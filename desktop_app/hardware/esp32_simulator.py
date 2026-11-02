@@ -87,6 +87,7 @@ class SimConfig:
     home_joints_s: float  # time the joint homing takes (simulator.home_joints_ms)
     initial_joint_deg: tuple[float, float]  # joint angles at power-up (simulator.initial_alpha_deg / initial_beta_deg)
     z_timeout_factor: float  # per-move Z timeout = factor x full travel (electrical.z_axis.timeout_factor)
+    z_reverse_settle_s: float  # a Z command against the running move brakes Z and waits this long (electrical.z_axis.reverse_settle_ms)
     pulses_per_rev: float  # 200 * f * i (drive section)
     joint_limits_deg: Optional[JointLimits]  # None: no joint limit is modelled (motion.joint_limits)
     max_speed_deg_s: Optional[float]  # F above it is error:2; None: no ceiling is modelled (motion.max_speed_deg_s)
@@ -105,6 +106,8 @@ class SimConfig:
                 raise ValueError(f"{name} must be > 0")
         if self.home_joints_s < 0:
             raise ValueError("home_joints_s must be >= 0")
+        if self.z_reverse_settle_s < 0:
+            raise ValueError("z_reverse_settle_s must be >= 0")
         if self.z_timeout_factor < 1.0:
             raise ValueError("z_timeout_factor must be >= 1 (the full travel has to fit)")
         if self.initial_z not in (ZState.TOP, ZState.BOTTOM):
@@ -161,6 +164,7 @@ class SimConfig:
             ),
             initial_joint_deg=pick("initial_joint_deg", joints, None, "simulator.initial_alpha_deg and initial_beta_deg"),
             z_timeout_factor=cfg.electrical.z_axis.timeout_factor,
+            z_reverse_settle_s=to_seconds(cfg.electrical.z_axis.reverse_settle_ms),
             pulses_per_rev=cfg.drive.pulses_per_rev,
             joint_limits_deg=(
                 ((limits.alpha_min_deg, limits.alpha_max_deg), (limits.beta_min_deg, limits.beta_max_deg))
@@ -211,8 +215,8 @@ class _Segment:
 class _ZMove:
     kind: str  # "ZUP", "ZDOWN" or "HOME" (the Z part of homing)
     target: float  # 0.0 = TOP, 1.0 = BOTTOM
-    started: float
-    deadline: float
+    started: float  # when the motor is (or was) driven; later than the command for a reversal, which first lets Z settle
+    deadline: float  # started + the Z timeout
 
 
 @dataclass
@@ -443,6 +447,13 @@ class Esp32Simulator:
     # State helpers
     # ------------------------------------------------------------------ #
 
+    @property
+    def z_motor_turning(self) -> bool:
+        """True while the Z motor is driven (a Z move is running and its settling time is over); False when it is braked or off."""
+        with self._lock:
+            move = self._z_move
+            return move is not None and _reached(self._clock(), move.started)
+
     def _z_state(self, now: float) -> ZState:
         position = self._z_now(now)
         if position <= _Z_TOP:
@@ -458,7 +469,7 @@ class Esp32Simulator:
             return self._z_pos
         if self._z_stall:
             return self._z_pos
-        step = (now - move.started) / self.config.z_travel_s
+        step = max(0.0, now - move.started) / self.config.z_travel_s  # before ``started`` the motor stands still (reversal)
         start = self._z_pos
         return min(move.target, start + step) if move.target > start else max(move.target, start - step)
 
@@ -633,11 +644,23 @@ class Esp32Simulator:
     def _start_z(self, kind: str, target: float, now: float) -> None:
         if self.joints_moving:
             self.violations.append(f"{kind} while the joints are moving")
-        if self._z_move is not None:
-            self._freeze_z(now)  # the new command replaces the running one
+        running = self._z_move
+        if running is not None and running.target == target:
+            self._ok()  # the move that runs (or waits to start) already goes this way: no new ramp, no new timeout, one done
+            return
+        started = now
+        if running is not None and self.config.z_reverse_settle_s > 0 and self._z_pos_differs(now, target):
+            # Against the running move: brake Z where it is and drive the other way only after the settling time. A command
+            # that arrives during that wait changes the target, never the wait.
+            started = running.started if running.started > now else now + self.config.z_reverse_settle_s
+        self._freeze_z(now)  # the new command replaces the running one (this also drops a homing job)
         self._ok()
-        self._z_move = _ZMove(kind, target, now, now + self.config.z_timeout_s)
+        self._z_move = _ZMove(kind, target, started, started + self.config.z_timeout_s)
         self._tick(now)
+
+    def _z_pos_differs(self, now: float, target: float) -> bool:
+        """True when Z is not already at ``target``: only then is there a motor to wait for."""
+        return self._z_now(now) != target
 
     def _freeze_z(self, now: float) -> None:
         self._z_pos = self._z_now(now)

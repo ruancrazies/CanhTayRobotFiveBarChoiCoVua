@@ -234,6 +234,7 @@ def test_stage_4b1_assumed_values_are_set_and_stay_assumed(cfg: Settings) -> Non
     assert (z.full_travel_ms, z.timeout_factor, z.pwm_frequency_hz) == (5000, 1.5, 10000)
     assert (z.duty_start_percent, z.duty_peak_percent, z.duty_ramp_ms) == (40, 70, 500)
     assert (z.duty_eased_percent, z.ease_after_travel_percent) == (40, 80)
+    assert z.reverse_settle_ms == 100
     assert cfg.electrical.limit_switches.debounce_ms == 8
     assert (cfg.commander.move_speed_deg_s, cfg.commander.acceleration_deg_s2) == (20.0, 40.0)
     assert (cfg.commander.ping_interval_ms, cfg.commander.grip_settle_ms) == (500, 400)
@@ -359,6 +360,9 @@ BAD_CONFIGS: list[tuple[str, Mutation, str]] = [
     ("duplicate ADC channel", lambda d: _set(d, "electrical.as5600.vdd_adc_channel", 0), "must be distinct"),
     ("fault thresholds reversed", lambda d: _set(d, "electrical.as5600.r_fault_low", 0.99), "r_fault_low"),
     ("Z timeout shorter than travel", lambda d: _set(d, "electrical.z_axis.timeout_factor", 0.5), "timeout_factor"),
+    ("negative Z reverse settle", lambda d: _set(d, "electrical.z_axis.reverse_settle_ms", -1), "reverse_settle_ms"),
+    ("Z reverse settle above 16 bits", lambda d: _set(d, "electrical.z_axis.reverse_settle_ms", 65536), "reverse_settle_ms"),
+    ("Z reverse settle as a string", lambda d: _set(d, "electrical.z_axis.reverse_settle_ms", "soon"), "reverse_settle_ms"),
     ("servo pulses reversed", lambda d: _set(d, "electrical.servo.pulse_at_0_deg_us", 3000), "pulse_at_0_deg_us"),
 ]
 

@@ -5,6 +5,9 @@
 // starts one with motion.bench_move_without_homing on. The line "@finish" is not a command: the (faked) joints
 // arrive at the targets they were started towards, Z arrives at the switch it drives to (unless "@zstall" was sent), time
 // runs on by FINISH_MS, and the core is polled (a WAIT may owe its done, a Z move its done or its timeout).
+// The line "@advance" lets time run on by kAdvanceSteps x kFinishStepMs (300 ms) with the core polled but nothing arriving: a Z
+// move is then somewhere in the middle of its travel. The line "@zturning" is not a command either: the core's reply is "zturning=1"
+// when the Z motor is being driven (raise or lower) and "zturning=0" when it is braked or off.
 // The line "@zstall" makes the Z motor turn without ever reaching a switch (a stuck carriage). "@both" presses both limit
 // switches (the debounce window passes) and "@clear" puts the carriage back on the top switch alone.
 // stdout, per input line:
@@ -83,6 +86,7 @@ class FakeHardware : public chessbot::HardwareOps {
 
 constexpr uint32_t kLineMs = 100;     // the clock advance of one command line (more than the debounce window)
 constexpr uint32_t kFinishStepMs = 100;
+constexpr int kAdvanceSteps = 3;      // "@advance": 300 ms
 constexpr int kFinishSteps = 100;     // "@finish" lets 10 s pass in steps: more than the Z timeout (1.5 x the full travel)
 
 chessbot::MotionConfig motion_config(bool bench) {
@@ -133,6 +137,15 @@ int main() {
         processor->poll_motion();
         processor->poll_z(now);
       }
+    } else if (strcmp(buffer, "@advance") == 0) {
+      for (int step = 0; step < kAdvanceSteps; ++step) {
+        now += kFinishStepMs;
+        processor->poll_motion();
+        processor->poll_z(now);
+      }
+    } else if (strcmp(buffer, "@zturning") == 0) {
+      const bool turning = hardware->z_drive == chessbot::ZDrive::kRaise || hardware->z_drive == chessbot::ZDrive::kLower;
+      printf("< zturning=%d\n", turning ? 1 : 0);
     } else if (strcmp(buffer, "@zstall") == 0) {
       hardware->z_stuck = true;
     } else if (strcmp(buffer, "@both") == 0 || strcmp(buffer, "@clear") == 0) {

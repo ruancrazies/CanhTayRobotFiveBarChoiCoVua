@@ -319,7 +319,10 @@ def test_the_core_does_not_repeat_a_config_or_pin_value(config: dict[str, str], 
     values = {str(int(_number(v))) for v in pins.values() if re.fullmatch(r"\d+", v)}
     values |= {str(int(_number(v))) for v in config.values() if re.fullmatch(r"\d{3,}", v)}
     for path in CORE_FILES:
-        copies = sorted(set(_decimal_literals(path.read_text(encoding="utf-8"))) & values)
+        # A line that says "// mathematics:" holds a number that is arithmetic, not a project value (100 for percent): a setting
+        # that happens to have the same number (reverse_settle_ms = 100) is a coincidence, not a copy.
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if "// mathematics:" not in line]
+        copies = sorted(set(_decimal_literals("\n".join(lines))) & values)
         assert copies == [], f"{path.name} repeats a value of config.h / pins.h: {copies}"
 
 

@@ -242,7 +242,9 @@ or a broken wire reads actuated.
 | `ZDOWN`, then `ZSTOP` while it runs | `ok`, `ok`; the motor stops; no `done` | and no `LIMIT_Z` when you send it right away |
 | `ZDOWN`, then `ESTOP` while it runs | `ok`, `!alarm:ESTOP`; the motor stops; no `done` | `RESET` afterwards |
 | `ZDOWN`, then `DISABLE` while it runs | `ok`, `ok`; the motor carries on and `done` arrives at the bottom | `DISABLE` never stops Z (SPEC 5.1) |
-| `ZDOWN`, then `ZUP` while it runs | `ok`, `ok`; the motor reverses; one `done` at the top | a new Z command replaces the running one. Avoid on a loaded axis |
+| `ZDOWN`, then `ZUP` while it runs | `ok`, `ok`; the motor brakes, stands still for `reverse_settle_ms` (100 ms), then turns the other way; one `done` at the top | **measure the pause** (it should be about 100 ms; look at the motor and the carriage). If the carriage still coasts into the reversal, raise `electrical.z_axis.reverse_settle_ms` in settings.yaml. Avoid on a loaded axis |
+| `ZDOWN`, then `ZDOWN` again while it runs | `ok`, `ok`; the motor does not stop or restart; one `done` at the bottom | a command in the direction Z already moves changes nothing |
+| `ZDOWN`, `ZUP`, then `ZSTOP` inside the 100 ms | `ok`, `ok`, `ok`; the motor never turns the other way; no `done` | a reversal that waits is cancelled by `ZSTOP` |
 | `DISABLE`, `ZDOWN` | `ok`, `ok` | Z needs no joint driver |
 | `ESTOP`, then `ZUP` | `!alarm:ESTOP`, `error:5` | `ZSTOP` is still `ok` in an ESTOP |
 | press both switches while a Z move runs | the motor stops at once, `!alarm:LIMIT_Z` only (no `done`) | |

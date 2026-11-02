@@ -90,6 +90,9 @@ constexpr uint8_t kZDutyEasedPercent = 40;
 // electrical.z_axis.ease_after_travel_percent: the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint8_t kZEaseAfterTravelPercent = 80;
+// electrical.z_axis.reverse_settle_ms: a ZUP or ZDOWN that arrives while Z moves the other way first brakes Z and waits this long before the motor is driven the other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint16_t kZReverseSettleMs = 100;
 
 // ---- Inputs ----------------------------------------------------------------------------------
 // electrical.limit_switches.debounce_ms: debounce window the firmware uses (SPEC 4.3: 5 to 10 ms)

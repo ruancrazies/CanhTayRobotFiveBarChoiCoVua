@@ -20,7 +20,8 @@ void tearDown(void) {}
 
 namespace {
 
-// 5000 ms full travel, timeout 1.5x = 7500 ms, 8 ms debounce, duty 40 -> 70 over 500 ms, eased to 40 after 80 % (4000 ms).
+// 5000 ms full travel, timeout 1.5x = 7500 ms, 8 ms debounce, duty 40 -> 70 over 500 ms, eased to 40 after 80 % (4000 ms),
+// 100 ms to settle before a reversal.
 ZConfig test_config() {
   ZConfig config;
   config.full_travel_ms = 5000;
@@ -31,6 +32,7 @@ ZConfig test_config() {
   config.duty_ramp_ms = 500;
   config.duty_eased_percent = 40;
   config.ease_after_travel_percent = 80;
+  config.reverse_settle_ms = 100;
   return config;
 }
 
@@ -362,18 +364,164 @@ void test_zstop_brakes_and_cancels_the_done() {
   TEST_ASSERT_EQUAL(0, rig.timeout);
 }
 
-void test_a_new_move_replaces_the_running_one_and_restarts_the_ramp_and_the_timeout() {
+// ---- reversal: brake, settle, then drive the other way -------------------------------------------------------------------
+// reverse_settle_ms is 100 in test_config(). A command against the move that is running brakes Z at once and starts the motor the
+// other way only after the settling time; a command in the direction Z already moves changes nothing.
+
+void test_a_reversal_brakes_and_waits_the_settling_time_before_the_motor_is_driven_the_other_way() {
   Rig rig;
   rig.mid();
   rig.z.start(true, rig.now);
-  rig.run(7000);
-  rig.z.start(false, rig.now);  // reversed
+  rig.run(500);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kReversing), static_cast<int>(rig.z.start(false, rig.now)));
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_EQUAL_UINT8(100, rig.z.duty_percent());
+  TEST_ASSERT_TRUE(rig.z.moving());  // the reversed move is still to run, and owes its done
+  rig.run(99);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));  // 99 ms: still standing
+  rig.run(1);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));  // 100 ms: the motor starts
+  TEST_ASSERT_EQUAL_UINT8(40, rig.z.duty_percent());                                    // from the start of the ramp
+}
+
+void test_the_reversed_move_ends_in_one_done_and_the_replaced_one_never_sends_its_done() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  rig.z.start(false, rig.now);
+  rig.run(300);
+  rig.bottom = true;
+  rig.run(30);
+  TEST_ASSERT_EQUAL(1, rig.done);
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+  rig.run(20000);
+  TEST_ASSERT_EQUAL(1, rig.done);
+}
+
+void test_the_timeout_of_a_reversed_move_starts_when_the_motor_does_and_the_old_one_is_gone() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(7450);  // 50 ms before the first move would time out
+  rig.z.start(false, rig.now);
+  rig.run(7599);  // the first move's timeout passed during the settling time: it must not fire; the new one is 7600 ms away
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+  rig.run(1);
+  TEST_ASSERT_EQUAL(1, rig.timeout);
+}
+
+void test_a_command_in_the_direction_z_already_moves_does_not_restart_the_motor() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(false, rig.now);
+  rig.run(1000);
+  TEST_ASSERT_EQUAL_UINT8(70, rig.z.duty_percent());  // the ramp is over
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kContinuing), static_cast<int>(rig.z.start(false, rig.now)));
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_EQUAL_UINT8(70, rig.z.duty_percent());  // a restarted ramp would be back at 40
+  rig.run(6499);                                      // 7499 ms after the FIRST command
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+  rig.run(1);
+  TEST_ASSERT_EQUAL(1, rig.timeout);  // the timeout was not pushed back by the second command
+}
+
+void test_a_command_in_the_same_direction_ends_in_a_single_done() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(false, rig.now);
+  rig.run(200);
+  rig.z.start(false, rig.now);
+  rig.bottom = true;
+  rig.run(30);
+  TEST_ASSERT_EQUAL(1, rig.done);
+  rig.run(20000);
+  TEST_ASSERT_EQUAL(1, rig.done);
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+}
+
+void test_a_command_in_the_direction_of_the_pending_reversal_does_not_extend_the_settling_time() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  rig.z.start(false, rig.now);
+  rig.run(60);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kContinuing), static_cast<int>(rig.z.start(false, rig.now)));
+  rig.run(39);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(1);  // 100 ms after the first command of the reversal, not after the second
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
+}
+
+void test_a_command_against_the_pending_reversal_changes_the_target_but_not_the_settling_time() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  rig.z.start(false, rig.now);
+  rig.run(60);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kReversing), static_cast<int>(rig.z.start(true, rig.now)));
+  rig.run(39);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(1);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+}
+
+void test_a_stop_during_the_settling_time_cancels_the_reversal_and_its_done() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  rig.z.start(false, rig.now);
+  rig.run(50);
+  rig.z.stop();
+  TEST_ASSERT_FALSE(rig.z.moving());
+  rig.run(500);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));  // the motor was never started
+  rig.bottom = true;
+  rig.run(30);
+  TEST_ASSERT_EQUAL(0, rig.done);
+  rig.run(20000);
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+}
+
+void test_a_reset_during_the_settling_time_cancels_the_reversal_too() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  rig.z.start(false, rig.now);
+  rig.run(50);
+  rig.z.reset();
+  rig.run(500);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_FALSE(rig.z.moving());
+}
+
+void test_without_a_settling_time_a_reversal_drives_the_other_way_at_once() {
+  ZConfig config = test_config();
+  config.reverse_settle_ms = 0;
+  Rig rig(config);
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(500);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kStarted), static_cast<int>(rig.z.start(false, rig.now)));
   TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
   TEST_ASSERT_EQUAL_UINT8(40, rig.z.duty_percent());
-  rig.run(1000);
-  TEST_ASSERT_EQUAL(0, rig.timeout);  // 7000 ms of the first move do not count against the second
-  rig.run(6600);
-  TEST_ASSERT_EQUAL(1, rig.timeout);
+}
+
+void test_the_settling_time_survives_the_millisecond_counter_wrapping() {
+  Rig rig;
+  rig.now = 0xFFFFFFFFu - 400u;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(300);
+  rig.z.start(false, rig.now);
+  rig.run(99);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(1);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));  // across 0xFFFFFFFF -> 0
 }
 
 // ---- LIMIT_Z ------------------------------------------------------------------------------------------------------
@@ -544,7 +692,17 @@ int main(int, char**) {
   RUN_TEST(test_the_timeout_starts_at_the_command_not_at_boot);
   RUN_TEST(test_a_glitch_that_stops_the_motor_but_is_not_confirmed_ends_in_the_timeout_alarm);
   RUN_TEST(test_zstop_brakes_and_cancels_the_done);
-  RUN_TEST(test_a_new_move_replaces_the_running_one_and_restarts_the_ramp_and_the_timeout);
+  RUN_TEST(test_a_reversal_brakes_and_waits_the_settling_time_before_the_motor_is_driven_the_other_way);
+  RUN_TEST(test_the_reversed_move_ends_in_one_done_and_the_replaced_one_never_sends_its_done);
+  RUN_TEST(test_the_timeout_of_a_reversed_move_starts_when_the_motor_does_and_the_old_one_is_gone);
+  RUN_TEST(test_a_command_in_the_direction_z_already_moves_does_not_restart_the_motor);
+  RUN_TEST(test_a_command_in_the_same_direction_ends_in_a_single_done);
+  RUN_TEST(test_a_command_in_the_direction_of_the_pending_reversal_does_not_extend_the_settling_time);
+  RUN_TEST(test_a_command_against_the_pending_reversal_changes_the_target_but_not_the_settling_time);
+  RUN_TEST(test_a_stop_during_the_settling_time_cancels_the_reversal_and_its_done);
+  RUN_TEST(test_a_reset_during_the_settling_time_cancels_the_reversal_too);
+  RUN_TEST(test_without_a_settling_time_a_reversal_drives_the_other_way_at_once);
+  RUN_TEST(test_the_settling_time_survives_the_millisecond_counter_wrapping);
   RUN_TEST(test_both_switches_actuated_is_limit_z_once_and_brakes);
   RUN_TEST(test_both_switches_again_after_a_reset_is_a_new_limit_z);
   RUN_TEST(test_the_releases_after_a_limit_z_are_not_new_alarms_until_reset);

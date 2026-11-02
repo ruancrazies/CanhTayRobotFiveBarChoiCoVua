@@ -366,12 +366,13 @@ def test_zstop_brakes_z_at_once_and_no_done_follows() -> None:
     assert bench.advance(0.49) == [] and bench.advance(0.01) == ["done"]
 
 
-def test_a_new_z_command_replaces_the_running_one() -> None:
+def test_a_z_command_against_the_running_one_replaces_it_after_the_settling_time() -> None:
     bench = Bench()
     bench.send("ZDOWN")
     bench.advance(0.5)
     assert bench.send("ZUP") == ["ok"]
-    assert bench.advance(0.5) == ["done"]  # one done only: the ZUP's
+    assert bench.advance(0.5) == []  # t = 1.0: braked for 0.1 s, then 0.5 s of travel back is still under way
+    assert bench.advance(0.11) == ["done"]  # one done only: the ZUP's (the full rules are in tests/test_z_reversal.py)
     assert bench.pos()["Z"] == "TOP"
 
 

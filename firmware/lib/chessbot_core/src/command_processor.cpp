@@ -328,9 +328,11 @@ void CommandProcessor::tick(uint32_t now_ms) {
   send_alarm(AlarmCode::kHB_TIMEOUT);
 }
 
-// ZUP / ZDOWN: ok, then done when the limit switch has been reached (at once when Z is already there). A Z move that is
-// running is replaced. The joint drivers play no part: Z is a DC motor. An unmeasured travel time (null in settings.yaml)
-// refuses the move, because the timeout cannot be computed.
+// ZUP / ZDOWN: ok, then done when the limit switch has been reached (at once when Z is already there). A command against the
+// Z move that is running brakes Z and drives the motor the other way after the settling time; a command in the direction Z already
+// moves changes nothing (ZAxis::start). Either way the answer is ok, and one done follows for the move that ends. The joint
+// drivers play no part: Z is a DC motor. An unmeasured travel time (null in settings.yaml) refuses the move, because the timeout
+// cannot be computed.
 void CommandProcessor::do_z_move(bool toward_top, uint32_t now_ms) {
   const ZAxis::StartResult result = z_axis_.start(toward_top, now_ms);
   if (result == ZAxis::StartResult::kNotConfigured) {

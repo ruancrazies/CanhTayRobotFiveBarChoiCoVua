@@ -40,6 +40,7 @@ assumed:
   - electrical.z_axis.duty_ramp_ms
   - electrical.z_axis.duty_eased_percent
   - electrical.z_axis.ease_after_travel_percent
+  - electrical.z_axis.reverse_settle_ms
   - electrical.servo.ledc_channel
   - electrical.servo.pwm_resolution_bits
   - motion.max_speed_deg_s
@@ -233,6 +234,9 @@ electrical:
     duty_eased_percent: 40
     # the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent
     ease_after_travel_percent: 80
+    # a ZUP or ZDOWN that arrives while Z moves the other way first brakes Z and waits this long before the motor is driven the
+    # other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once
+    reverse_settle_ms: 100
     # level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW
     motor_pins_boot_level: LOW
   servo:

@@ -13,7 +13,7 @@ written next to it in the file.
 - Per-machine values (Stockfish path, serial port) are overridden in `config/local.yaml` (git-ignored); the
   `STOCKFISH_PATH` environment variable comes first. Neither is shown here.
 
-161 values, 49 of them assumed.
+162 values, 50 of them assumed.
 
 ## geometry
 
@@ -102,6 +102,7 @@ written next to it in the file.
 | `electrical.z_axis.duty_ramp_ms` | `500` | ms | yes | `kZDutyRampMs` | time the duty takes to ramp from duty_start_percent to duty_peak_percent |
 | `electrical.z_axis.duty_eased_percent` | `40` | % | yes | `kZDutyEasedPercent` | Z motor duty near the end of the travel (eased, so the carriage meets the limit switch gently), in percent |
 | `electrical.z_axis.ease_after_travel_percent` | `80` | % | yes | `kZEaseAfterTravelPercent` | the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent |
+| `electrical.z_axis.reverse_settle_ms` | `100` | ms | yes | `kZReverseSettleMs` | a ZUP or ZDOWN that arrives while Z moves the other way first brakes Z and waits this long before the motor is driven the other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once |
 | `electrical.z_axis.motor_pins_boot_level` | `LOW` |  |  | `kZMotorPinsBootLevel` | level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW |
 | `electrical.servo.model` | `SG90` |  |  |  | gripper servo model |
 | `electrical.servo.pwm_frequency_hz` | `50` | Hz |  | `kServoPwmHz` | servo PWM frequency |
@@ -283,6 +284,7 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `electrical.z_axis.full_travel_ms`
 - `electrical.z_axis.ledc_channel`
 - `electrical.z_axis.pwm_resolution_bits`
+- `electrical.z_axis.reverse_settle_ms`
 - `grasp.close_deg.B`
 - `grasp.close_deg.K`
 - `grasp.close_deg.N`

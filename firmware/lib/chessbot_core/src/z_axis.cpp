@@ -20,6 +20,7 @@ ZConfig ZConfig::from_project() {
   config.duty_ramp_ms = config::kZDutyRampMs;
   config.duty_eased_percent = config::kZDutyEasedPercent;
   config.ease_after_travel_percent = config::kZEaseAfterTravelPercent;
+  config.reverse_settle_ms = config::kZReverseSettleMs;
   return config;
 }
 
@@ -68,6 +69,8 @@ ZAxis::ZAxis(const ZConfig& config)
       moving_(false),
       toward_top_(false),
       limit_reached_(false),
+      pending_(false),
+      pending_since_ms_(0),
       limit_z_latched_(false),
       top_was_stable_(false),
       release_expected_(false),
@@ -87,23 +90,42 @@ ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms) {
     }
     return StartResult::kAlreadyThere;
   }
-  drive_ = toward_top ? ZDrive::kRaise : ZDrive::kLower;
+  if (moving_ && toward_top == toward_top_) {
+    return StartResult::kContinuing;  // the move that runs (or waits to start) already goes this way: it carries on, untouched
+  }
+  const bool reversing = moving_;
   toward_top_ = toward_top;
   if (!toward_top) {
     release_expected_ = true;
     release_grace_running_ = false;
   }
+  if (reversing && !pending_) {  // against a running move: brake now and let the motor and the carriage stand still
+    drive_ = ZDrive::kBrake;
+    limit_reached_ = false;
+    pending_ = true;
+    pending_since_ms_ = now_ms;
+  }
+  if (pending_ && config_.reverse_settle_ms != 0) {
+    return StartResult::kReversing;  // a command against a reversal that waits changes the target, not the wait
+  }
+  begin_drive(now_ms);
+  return StartResult::kStarted;
+}
+
+void ZAxis::begin_drive(uint32_t now_ms) {
+  drive_ = toward_top_ ? ZDrive::kRaise : ZDrive::kLower;
   moving_ = true;
+  pending_ = false;
   limit_reached_ = false;
   started_ms_ = now_ms;
   duty_ = config_.duty_percent(0);
-  return StartResult::kStarted;
 }
 
 void ZAxis::stop() {
   drive_ = ZDrive::kBrake;
   moving_ = false;
   limit_reached_ = false;
+  pending_ = false;  // a reversal that waits is cancelled with the move: the motor is never driven
 }
 
 void ZAxis::reset() {
@@ -118,6 +140,11 @@ ZEvent ZAxis::poll(uint32_t now_ms, bool top_actuated, bool bottom_actuated) {
   const bool bottom_stable = bottom_.stable();
   const bool was_at_top = top_was_stable_;
   top_was_stable_ = top_stable;
+
+  // A reversal whose settling time is over: the motor is driven the other way now, from the start of the ramp.
+  if (pending_ && static_cast<uint32_t>(now_ms - pending_since_ms_) >= config_.reverse_settle_ms) {
+    begin_drive(now_ms);
+  }
 
   // The raw reading brakes the motor at once, as the limit-switch interrupt does a moment earlier on the board. The move
   // is only reported done when the debounced switch confirms it.
@@ -148,8 +175,8 @@ ZEvent ZAxis::poll(uint32_t now_ms, bool top_actuated, bool bottom_actuated) {
     return ZEvent::kLimitZ;
   }
 
-  if (!moving_) {
-    return ZEvent::kNone;
+  if (!moving_ || pending_) {
+    return ZEvent::kNone;  // nothing runs, or the motor still stands: no ramp and no timeout until it has been started
   }
   if (limit_reached_ && (toward_top_ ? top_stable : bottom_stable)) {
     moving_ = false;
