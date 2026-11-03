@@ -48,3 +48,20 @@ def test_the_s2_section_says_what_to_type_what_to_see_and_how_to_stop() -> None:
     ):
         assert needle in section, needle
     assert "Z=MID" in section and "Z=TOP" in section and "Z=BOTTOM" in section
+
+
+def test_the_s3_section_says_what_to_type_what_to_see_and_how_to_stop() -> None:
+    from desktop_app.utils.settings import load_settings
+
+    section = BRINGUP[BRINGUP.index("## 10. Stage 4b-2, S3: the gripper"):]
+    for needle in (
+        f"`INFO FW={load_settings(overlay=False).firmware.version} PROTO=1`", "`GRIP S=90`", "`GRIP S=181`", "`error:2`", "`error:5`",
+        "**How to stop safely.**", "D32", "NOT\nconnected to the PWM hardware", "only then connects the pin", "angle_min_deg",
+        "pulse_at_0_deg_us", "no twitch", "What to report",
+    ):
+        assert needle in section, needle
+
+
+def test_grip_is_no_longer_called_a_stub_in_the_doc() -> None:
+    assert "`GRIP S=90` (not in an ESTOP) | `ok`" in BRINGUP
+    assert "GRIP S=90` (not in an ESTOP) | `error:1`" not in BRINGUP

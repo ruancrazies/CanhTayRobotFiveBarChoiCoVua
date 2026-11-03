@@ -2,9 +2,13 @@
 
 Stage 4a is the serial skeleton: `INFO`, `PING`, `ENABLE`, `DISABLE`, `ESTOP`, `RESET`. Sections 1 to 7 are the stage 4a
 checks (they still hold; the `MOVE` lines in them use values inside the limits). Stage 4b-1 S1 adds joint motion
-(`MOVE`, `ACCEL`, `WAIT`, `POS`): section 8; S2 adds the Z axis (`ZUP`, `ZDOWN`, `ZSTOP`): section 9. `HOME` is still a stub: it is understood, passes the gates of
-SPEC 5.2 (`error:5`, `error:6`) and answers `error:1`. The servo and the sensors do not exist yet; the commands for
-them are understood but answer `error:1`.
+(`MOVE`, `ACCEL`, `WAIT`, `POS`): section 8; S2 adds the Z axis (`ZUP`, `ZDOWN`, `ZSTOP`): section 9; S3 adds the gripper
+(`GRIP`): section 10. `HOME` is still a stub: it is understood, passes the gates of
+SPEC 5.2 (`error:5`, `error:6`) and answers `error:1`. The sensors do not exist yet.
+
+`INFO` prints the version of the **last** stage in the firmware (`firmware.version` in `config/settings.yaml`). Each stage
+section was written for the version it names; the rows of sections 8 and 9 that say `4b1-s2` still hold, only the version
+text in the `INFO` reply is newer.
 
 Read SPEC section 14 before powering the motors. For this stage: motors disconnected from the arm (or the
 arm in a safe position), TB6600 current set low, 24 V fused, your hand near the power switch.
@@ -76,7 +80,7 @@ Type each line, press Enter. Replies are exact.
 | Type | Expected reply | Also check |
 | --- | --- | --- |
 | *(nothing, after reset)* | no output | multimeter: D13 and D26 at 3.3 V (drivers enabled, shafts hold); D4, D18, D19 at 0 V |
-| `INFO` | `INFO FW=4b1-s2 PROTO=1` then `ok` | |
+| `INFO` | `INFO FW=4b2-s3 PROTO=1` then `ok` | |
 | `PING` | `ok` | |
 | `DISABLE` | `ok` | D13 and D26 drop to 0 V; shafts turn freely by hand (SPEC 14 step 4) |
 | `ENABLE` | `ok` | D13 and D26 back to 3.3 V; shafts hold |
@@ -99,7 +103,7 @@ Type each line, press Enter. Replies are exact.
 | `ping` | `error:1` | names are case sensitive |
 | `PING x` | `error:2` | unknown parameter |
 | `GRIP S=181` | `error:2` | parameter out of range |
-| `GRIP S=90` (not in an ESTOP) | `error:1` | stub: parsed, not implemented yet (`HOME` is in the rows above; `MOVE`, `ACCEL`, `WAIT`, `POS` exist from S1, section 8, and `ZUP`, `ZDOWN`, `ZSTOP` from S2, section 9). In an ESTOP `ZUP`, `ZDOWN` and `GRIP` answer `error:5`, `ZSTOP` answers `ok` |
+| `GRIP S=90` (not in an ESTOP) | `ok` | implemented from S3, section 10 (before S3 it was an `error:1` stub). `HOME` is the only stub left (rows above); `MOVE`, `ACCEL`, `WAIT`, `POS` exist from S1, section 8, and `ZUP`, `ZDOWN`, `ZSTOP` from S2, section 9. In an ESTOP `ZUP`, `ZDOWN` and `GRIP` answer `error:5`, `ZSTOP` answers `ok` |
 | an empty line | no reply | |
 
 If every row matches, stage 4a is done. If a row does not, paste the lines you typed and the lines you got.
@@ -255,3 +259,42 @@ heartbeat in S2: a Z move that is running carries on until a switch or the timeo
 What to report: the lines you typed and the lines you got, which way `ZDOWN` turned the motor, the measured travel time
 (from `ZDOWN` to `done`), whether the stop at a switch felt hard (a jerk) or soft, the voltage on D4, D18, D19 during the
 run and during the stop, and any `LIMIT_Z` or `Z_TIMEOUT` you did not expect.
+
+## 10. Stage 4b-2, S3: the gripper
+
+New in this step: `GRIP S=<angle>` moves the SG90 servo on D32 (its own LEDC channel and timer, not the Z motor's). `INFO` says
+`FW=4b2-s3`. **Not in S3:** `HOME` (still `error:1`), the AS5600 / ADS1115 (`SA`, `SB` stay 0), and the heartbeat (a missing `PING`
+stops nothing until the last stage).
+
+**How the servo stays quiet at power-up.** At boot the servo signal pin is driven LOW, like the other output pins, and it is NOT
+connected to the PWM hardware. No pulse reaches the servo until the first `GRIP`: that call sets the PWM channel up, loads the pulse
+width of the requested angle into it, and only then connects the pin, so the very first pulse already has the right width. A servo
+that sees no pulse does not move, so there is no twitch at power-up and none at the first `GRIP`. After the first `GRIP` the pin
+keeps its 50 Hz signal and the servo holds the last angle (also after `ESTOP`, `DISABLE` and a heartbeat timeout: the servo is
+not stopped by them).
+
+**Before you start (SPEC 14, servo step).** The servo has its own 5 V supply and a GND shared with the ESP32 (SPEC 4.2). Take the
+gripper off the mechanism or open it fully first: until you have measured the mechanical stops, a `GRIP` can push the fingers
+against a stop. Start near the middle (`GRIP S=90`) and move in small steps. The pulse limits (`electrical.servo.pulse_at_0_deg_us`
+500 and `pulse_at_180_deg_us` 2500) and the allowed range (`angle_min_deg` 0, `angle_max_deg` 180) are assumed until you confirm
+them on the real gripper; a `GRIP` outside the range is `error:2` and the servo does not move.
+
+| Do this | Expected | Also check |
+| --- | --- | --- |
+| reset the board, servo connected | no output; the servo does not move or buzz | oscilloscope or multimeter on D32: 0 V (no pulse) |
+| `INFO` | `INFO FW=4b2-s3 PROTO=1`, `ok` | |
+| `GRIP S=90` | `ok` (no `done`) | the servo goes to the middle; D32 now carries 50 Hz pulses of 1500 us. **Note** that the servo gives no feedback: `ok` only says the pulse was set |
+| `GRIP S=0`, then `GRIP S=180` | `ok`, `ok` | pulses of 500 us and 2500 us; listen for a servo that strains against a stop: send `GRIP` with a smaller angle at once and set `angle_min_deg` / `angle_max_deg` |
+| `GRIP S=45.5` | `ok` | a fractional angle works |
+| `GRIP S=181`, `GRIP S=-1`, `GRIP`, `GRIP S=abc` | `error:2` each | nothing changes on D32 |
+| `DISABLE`, `GRIP S=60` | `ok`, `ok` | the gripper needs no driver and no homing |
+| `ESTOP`, `GRIP S=60` | `!alarm:ESTOP`, `error:5` | the servo stays where it was; `RESET` afterwards |
+| `ESTOP`, `GRIP S=999` | `!alarm:ESTOP`, `error:2` | check 2 (bad parameter) comes before check 3 (ESTOP) |
+
+**How to stop safely.** `GRIP` to a safe angle, or cut the servo's own 5 V supply. `ESTOP` does not stop the servo (it keeps holding
+its last angle); the 24 V switch does not either, because the servo has its own supply. If the servo buzzes against a stop,
+send `GRIP` with an angle away from the stop or cut its 5 V at once.
+
+What to report: the lines you typed and the lines you got, the angle at which each finger touches the piece and each mechanical stop
+(so the allowed range and the grasp angles can be set), the pulse widths you measured at `S=0`, `S=90` and `S=180`, and whether the servo
+moved or buzzed at power-up.

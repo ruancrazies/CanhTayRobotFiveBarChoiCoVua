@@ -346,10 +346,16 @@ def test_the_boot_function_drives_both_tb6600_ena_pins_and_the_three_z_pins() ->
     assert enable and "kTb6600Ena1" in enable.group(1) and "kTb6600Ena2" in enable.group(1)
 
 
-def test_stage_4b1_s2_touches_only_the_joint_stepper_z_and_limit_pins() -> None:
-    """Stage 4b-1 drives the joint STEP/DIR pins (FastAccelStepper), the L298 / LEDC and the two limit switches; no servo, no I2C."""
+def _function_body(code: str, signature: str) -> str:
+    found = re.search(signature + r"\s*\{(.*?)\n\}", code, re.S)
+    assert found, signature
+    return found.group(1)
+
+
+def test_stage_4b2_s3_touches_the_joint_stepper_z_limit_and_servo_pins_but_no_i2c_yet() -> None:
+    """Stage 4b-2 drives the joint STEP/DIR pins (FastAccelStepper), the L298 / LEDC, the two limit switches and the servo; no I2C."""
     code = _code_only(MAIN_CPP.read_text(encoding="utf-8"))
-    for name in ("kServoPwm", "kI2cSda", "kI2cScl", "kServoLedcChannel"):
+    for name in ("kI2cSda", "kI2cScl", "kAds1115I2cAddress"):
         assert name not in code, name
     for call in ("Wire.", "analogWrite", "tone(", "ledcAttach("):  # ledcAttach( is the 3.x API; Arduino-ESP32 2.0.x has ledcAttachPin
         assert call not in code, call
@@ -359,12 +365,35 @@ def test_stage_4b1_s2_touches_only_the_joint_stepper_z_and_limit_pins() -> None:
     assert "setAutoEnable(false)" in code
 
 
+def test_the_servo_pin_is_low_at_boot_and_only_the_first_grip_starts_the_signal() -> None:
+    """SPEC 10.2: no pulse until the first GRIP. The boot function holds the pin LOW and never touches LEDC for the servo."""
+    code = _code_only(MAIN_CPP.read_text(encoding="utf-8"))
+    boot = _function_body(code, r"void\s+hold_boot_levels\s*\(\s*\)")
+    assert "drive_pin(chessbot::pins::kServoPwm, LOW)" in boot
+    assert "ledc" not in boot
+    setup = _function_body(code, r"void\s+setup\s*\(\s*\)")
+    assert "write_servo_duty" not in setup and "kServoLedcChannel" not in setup and "ledc" not in setup
+    # The one place that starts the signal: set the channel up, load the first pulse, and only then attach the pin.
+    start = _function_body(code, r"void\s+write_servo_duty\s*\(\s*uint32_t\s+duty_ticks\s*\)")
+    assert "if (!g_servo_started)" in start
+    order = [start.index(call) for call in ("ledcSetup(", "ledcWrite(", "ledcAttachPin(")]
+    assert order == sorted(order), "the pin must be attached to LEDC after the channel exists and holds the first pulse width"
+    assert "chessbot::pins::kServoPwm, channel" in start
+    # Nothing else in the file may attach the servo pin or write the servo channel.
+    assert code.count("ledcAttachPin(chessbot::pins::kServoPwm") == 1
+    assert code.count("ledcSetup(chessbot::config::kServoLedcChannel") + code.count("ledcSetup(channel, chessbot::config::kServoPwmHz") == 1
+
+
 def test_the_z_pwm_uses_the_2_0_x_ledc_api_on_its_own_channel_and_never_the_servo_timer() -> None:
     code = _code_only(MAIN_CPP.read_text(encoding="utf-8"))
     assert "ledcSetup(chessbot::config::kZMotorLedcChannel" in code
     assert "ledcAttachPin(chessbot::pins::kL298Ena, chessbot::config::kZMotorLedcChannel)" in code
     assert code.count("ledcWrite(") >= 4
-    assert "kServoLedcChannel" not in code
+    # The servo channel is named in the servo function only; the Z functions never touch it.
+    for z_function in (r"void\s+drive_z_pins\s*\(", r"void\s+connect_z_axis\s*\("):
+        found = re.search(z_function + r".*?\n\}", code, re.S)
+        assert found and "Servo" not in found.group(0)
+    assert code.count("kServoLedcChannel") == 1
 
 
 def test_the_limit_switch_interrupt_is_in_iram_and_calls_nothing_unsafe() -> None:

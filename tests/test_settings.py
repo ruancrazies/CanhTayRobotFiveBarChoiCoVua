@@ -180,6 +180,7 @@ def test_z_axis_and_servo_conventions(cfg: Settings) -> None:
     assert servo.separate_5v_supply is True
     assert servo.common_gnd_with_esp32 is True
     assert servo.separate_ledc_channel_and_timer is True
+    assert (servo.angle_min_deg, servo.angle_max_deg) == (0.0, 180.0)  # the whole servo travel until the gripper is measured
 
 
 # --------------------------------------------------------------------------- #
@@ -360,6 +361,10 @@ BAD_CONFIGS: list[tuple[str, Mutation, str]] = [
     ("fault thresholds reversed", lambda d: _set(d, "electrical.as5600.r_fault_low", 0.99), "r_fault_low"),
     ("Z timeout shorter than travel", lambda d: _set(d, "electrical.z_axis.timeout_factor", 0.5), "timeout_factor"),
     ("servo pulses reversed", lambda d: _set(d, "electrical.servo.pulse_at_0_deg_us", 3000), "pulse_at_0_deg_us"),
+    ("servo angle range empty", lambda d: _set(d, "electrical.servo.angle_min_deg", 180.0), "angle_min_deg < angle_max_deg"),
+    ("servo angle range above 180", lambda d: _set(d, "electrical.servo.angle_max_deg", 181.0), "angle_max_deg <= 180"),
+    ("servo angle range below 0", lambda d: _set(d, "electrical.servo.angle_min_deg", -1.0), "0 <= angle_min_deg"),
+    ("servo pulse longer than the PWM period", lambda d: _set(d, "electrical.servo.pwm_frequency_hz", 1000), "shorter than the PWM period"),
 ]
 
 

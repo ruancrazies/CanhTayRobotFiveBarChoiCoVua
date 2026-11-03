@@ -13,7 +13,7 @@ written next to it in the file.
 - Per-machine values (Stockfish path, serial port) are overridden in `config/local.yaml` (git-ignored); the
   `STOCKFISH_PATH` environment variable comes first. Neither is shown here.
 
-161 values, 49 of them assumed.
+163 values, 53 of them assumed.
 
 ## geometry
 
@@ -105,8 +105,10 @@ written next to it in the file.
 | `electrical.z_axis.motor_pins_boot_level` | `LOW` |  |  | `kZMotorPinsBootLevel` | level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW |
 | `electrical.servo.model` | `SG90` |  |  |  | gripper servo model |
 | `electrical.servo.pwm_frequency_hz` | `50` | Hz |  | `kServoPwmHz` | servo PWM frequency |
-| `electrical.servo.pulse_at_0_deg_us` | `500` | us |  | `kServoPulseMinUs` | pulse width at 0 degrees |
-| `electrical.servo.pulse_at_180_deg_us` | `2500` | us |  | `kServoPulseMaxUs` | pulse width at 180 degrees |
+| `electrical.servo.pulse_at_0_deg_us` | `500` | us | yes | `kServoPulseMinUs` | pulse width at 0 degrees (the lower pulse limit: the servo is never driven with a shorter pulse) |
+| `electrical.servo.pulse_at_180_deg_us` | `2500` | us | yes | `kServoPulseMaxUs` | pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse) |
+| `electrical.servo.angle_min_deg` | `0.0` | deg | yes | `kServoAngleMinDeg` | smallest GRIP angle the firmware accepts (a GRIP below it is error:2); the gripper may hit its mechanical stop before 0 |
+| `electrical.servo.angle_max_deg` | `180.0` | deg | yes | `kServoAngleMaxDeg` | largest GRIP angle the firmware accepts (a GRIP above it is error:2); the gripper may hit its mechanical stop before 180 |
 | `electrical.servo.pwm_resolution_bits` | `16` | bits | yes | `kServoPwmResolutionBits` | PWM resolution of the servo LEDC channel |
 | `electrical.servo.ledc_channel` | `2` |  | yes | `kServoLedcChannel` | LEDC channel of the servo PWM (must use a different timer than the Z motor) |
 | `electrical.servo.separate_5v_supply` | `true` |  |  |  | the servo has its own 5 V supply |
@@ -151,7 +153,7 @@ written next to it in the file.
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `firmware.version` | `4b1-s2` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
+| `firmware.version` | `4b2-s3` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
 
 ## commander
 
@@ -271,7 +273,11 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `commander.send_timeout_ms`
 - `commander.start_tolerance_deg`
 - `electrical.limit_switches.debounce_ms`
+- `electrical.servo.angle_max_deg`
+- `electrical.servo.angle_min_deg`
 - `electrical.servo.ledc_channel`
+- `electrical.servo.pulse_at_0_deg_us`
+- `electrical.servo.pulse_at_180_deg_us`
 - `electrical.servo.pwm_resolution_bits`
 - `electrical.tb6600.joint1_dir_high_counts_up`
 - `electrical.tb6600.joint2_dir_high_counts_up`

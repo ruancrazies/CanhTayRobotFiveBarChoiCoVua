@@ -50,6 +50,8 @@ ALLOWED_LITERALS: dict[str, dict[Literal, str]] = {
         90.0: "mathematics: the singularity margin lives in [0, 90) degrees",
         100: "mathematics: a percentage cannot exceed 100",
         1000.0: "unit conversion: milliseconds per second",
+        1000000.0: "unit conversion: microseconds per second (the servo PWM period)",
+        180.0: "the servo pulses map 0 to 180 degrees: the span is in the names pulse_at_0_deg_us / pulse_at_180_deg_us",
         360.0: "mathematics: degrees in a full turn",
     },
     "desktop_app/kinematics/five_bar.py": {
@@ -113,6 +115,11 @@ ALLOWED_LITERALS: dict[str, dict[Literal, str]] = {
     },
     "firmware/lib/chessbot_core/src/z_axis.cpp": {
         "100": "mathematics: a duty and a share of the travel time are percentages",
+    },
+    "firmware/lib/chessbot_core/src/servo.cpp": {
+        "180.0": "the servo pulses map 0 to 180 degrees (SPEC 4.2: pulse_at_0_deg_us / pulse_at_180_deg_us)",
+        "1000000.0": "unit conversion: microseconds per second (pulse width -> LEDC ticks)",
+        "0.5": "mathematics: rounding to the nearest tick",
     },
     "firmware/lib/chessbot_core/src/motion.cpp": {
         "360.0": "mathematics: degrees in a full turn (steps per degree = steps per revolution / 360)",

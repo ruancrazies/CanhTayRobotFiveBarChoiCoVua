@@ -3,14 +3,15 @@
 // tests run it with fakes.
 //
 // Stage 4a implements INFO, PING, ENABLE, DISABLE, ESTOP and RESET. Stage 4b-1 (S1) adds the joint commands MOVE,
-// ACCEL, WAIT and POS. HOME, ZUP, ZDOWN, ZSTOP and GRIP are parsed (a malformed one is error:2) and then answered
-// error:1 ("not implemented yet") until their stage; HOME already passes through the gates below.
+// ACCEL, WAIT and POS, S2 the Z commands ZUP, ZDOWN and ZSTOP, S3 GRIP. HOME is parsed (a malformed one is error:2) and
+// then answered error:1 ("not implemented yet") until its stage; it already passes through the gates below.
 //
 // Order of checks for a line (SPEC 5.2, "Order of checks"; CB_CHECK_ORDER in protocol.h; the same order as the
 // PC simulator, desktop_app/hardware/esp32_simulator.py). The first check that fails decides the reply:
 //   0. blank line: no reply                     1. unknown command: error:1
 //   2. bad parameter: error:2 (also: a MOVE outside the joint soft limits or with F above the speed ceiling, an ACCEL
-//      above the acceleration ceiling)             3. in ESTOP and not accepted there: error:5
+//      above the acceleration ceiling, a GRIP outside the servo angle range)
+//   3. in ESTOP and not accepted there: error:5
 //   4. needs the joint drivers and they are disabled: error:6 (MOVE; HOME with no flag or with AB; not HOME Z)
 //   5. needs a homed arm: error:4 (MOVE)        6. the motion queue is full: error:3 (MOVE)
 //   7. the command itself (a stub in 4a: error:1)
@@ -32,6 +33,7 @@
 #include "command_queue.h"
 #include "device_state.h"
 #include "motion.h"
+#include "servo.h"
 #include "z_axis.h"
 #include "project_headers.h"
 
@@ -72,6 +74,10 @@ class HardwareOps {
   virtual void drive_z(ZDrive drive, uint8_t duty_percent) = 0;
   // The RAW level of a limit switch: true = actuated (pressed, or the wire is broken).
   virtual bool limit_actuated(ZLimit limit) = 0;
+  // Set the gripper servo pulse as LEDC duty ticks (ServoConfig::duty_ticks). The board gives the servo NO pulse at all
+  // until the first call (the pin is held LOW from boot), and the first call starts the 50 Hz signal already at the
+  // wanted width, so the servo never twitches at power-up. Not pure: the fakes of the earlier stages need no servo.
+  virtual void set_servo_duty(uint32_t duty_ticks) { (void)duty_ticks; }
 };
 
 // Defined by the unit tests only, to preset the device state (stage 4a has no HOME that could set the homed
@@ -81,7 +87,7 @@ struct CommandProcessorTestPeer;
 class CommandProcessor {
  public:
   CommandProcessor(ResponseSink* sink, HardwareOps* hardware, const MotionConfig& motion = MotionConfig::from_project(),
-                   const ZConfig& z = ZConfig::from_project());
+                   const ZConfig& z = ZConfig::from_project(), const ServoConfig& servo = ServoConfig::from_project());
 
   // One framed line (no terminator). ``now_ms`` is the free-running millisecond clock.
   void handle_line(const char* line, uint32_t now_ms);
@@ -138,6 +144,7 @@ class CommandProcessor {
   void do_pos();
   void do_z_move(bool toward_top, uint32_t now_ms);
   void do_zstop();
+  void do_grip(const Command& command);
   // Give the board the drive and duty the Z logic wants now (only when they changed).
   void apply_z_drive();
   // The emergency stop of an alarm that is not the ESTOP command (LIMIT_Z).
@@ -150,6 +157,7 @@ class CommandProcessor {
   ResponseSink* sink_;
   HardwareOps* hardware_;
   MotionConfig motion_;
+  ServoConfig servo_;
   DeviceState state_;
   HeartbeatWatchdog watchdog_;
   CommandQueue queue_;

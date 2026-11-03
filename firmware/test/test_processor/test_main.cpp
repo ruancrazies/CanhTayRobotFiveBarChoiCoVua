@@ -440,8 +440,9 @@ void test_a_bad_frame_is_error_1() {
 
 void test_every_not_yet_implemented_command_parses_and_answers_error_1() {
   Bench bench;
-  // MOVE, ACCEL, WAIT and POS are real since S1 (test/test_motion), ZUP, ZDOWN and ZSTOP since S2 (test/test_zcommands).
-  const char* stubs[] = {"HOME", "HOME Z", "HOME AB", "GRIP S=90"};
+  // MOVE, ACCEL, WAIT and POS are real since S1 (test/test_motion), ZUP, ZDOWN and ZSTOP since S2 (test/test_zcommands),
+  // GRIP since S3 (test/test_servo).
+  const char* stubs[] = {"HOME", "HOME Z", "HOME AB"};
   for (const char* line : stubs) {
     expect(bench.send(line), {"error:1"}, line);
   }
@@ -457,7 +458,7 @@ void test_the_stubs_are_exactly_the_commands_that_are_not_yet_implemented() {
   // Guards the report: a command that is neither implemented nor answered error:1 would be a surprise.
   // MOVE is "implemented" for this test: with the drivers enabled and the arm not homed the gates answer error:4,
   // never the error:1 of a stub.
-  const char* implemented[] = {"INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", "MOVE", "ACCEL", "WAIT", "POS", "ZUP", "ZDOWN", "ZSTOP"};
+  const char* implemented[] = {"INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", "MOVE", "ACCEL", "WAIT", "POS", "ZUP", "ZDOWN", "ZSTOP", "GRIP"};
   Bench bench;
   for (uint8_t c = 0; c < protocol::kCommandCount; ++c) {
     const std::string name = protocol::kCommands[c].name;

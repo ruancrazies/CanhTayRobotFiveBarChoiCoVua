@@ -16,7 +16,7 @@ namespace config {
 
 // ---- Identity --------------------------------------------------------------------------------
 // firmware.version: FW= of the INFO reply: one token, no spaces, no '='
-constexpr char kFirmwareVersion[] = "4b1-s2";
+constexpr char kFirmwareVersion[] = "4b2-s3";
 
 // ---- Serial ----------------------------------------------------------------------------------
 // serial.baud: serial baud rate (SPEC 5: suggested 115200); platformio.ini monitor_speed must equal it (a test checks)
@@ -64,10 +64,18 @@ constexpr uint8_t kZMotorPwmResolutionBits = 8;
 // electrical.servo.pwm_resolution_bits: PWM resolution of the servo LEDC channel
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint8_t kServoPwmResolutionBits = 16;
-// electrical.servo.pulse_at_0_deg_us: pulse width at 0 degrees
+// electrical.servo.pulse_at_0_deg_us: pulse width at 0 degrees (the lower pulse limit: the servo is never driven with a shorter pulse)
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint16_t kServoPulseMinUs = 500;
-// electrical.servo.pulse_at_180_deg_us: pulse width at 180 degrees
+// electrical.servo.pulse_at_180_deg_us: pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse)
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint16_t kServoPulseMaxUs = 2500;
+// electrical.servo.angle_min_deg: smallest GRIP angle the firmware accepts (a GRIP below it is error:2); the gripper may hit its mechanical stop before 0
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kServoAngleMinDeg = 0.0f;
+// electrical.servo.angle_max_deg: largest GRIP angle the firmware accepts (a GRIP above it is error:2); the gripper may hit its mechanical stop before 180
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kServoAngleMaxDeg = 180.0f;
 
 // ---- Z axis (0 = not decided) ----------------------------------------------------------------
 // electrical.z_axis.timeout_factor: per-move Z timeout = this factor x the full-travel time

@@ -1,4 +1,4 @@
-// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2) against a recording Arduino stub and a recording model of
+// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2, 4b-2 S3) against a recording Arduino stub and a recording model of
 // FastAccelStepper (tools/host_main/FastAccelStepper.h):
 //  * SPEC 10.2 boot: the first thing setup() does is drive the two TB6600 ENA pins HIGH and the three Z
 //    motor pins LOW, before anything else; nothing is sent at boot; the joint steppers are connected right after,
@@ -8,7 +8,9 @@
 //  * the glue: a MOVE through the real core reaches the library as speed, acceleration and an absolute target per
 //    joint, and DISABLE / ESTOP / RESET stop both joints without touching an ENA pin;
 //  * the Z axis (S2): one LEDC channel for ENA, the two limit pins as inputs with an interrupt on every edge, the L298
-//    levels of raise / lower / brake / coast, and the interrupt's stop (IN1 equal IN2) when the limit it drives to is hit.
+//    levels of raise / lower / brake / coast, and the interrupt's stop (IN1 equal IN2) when the limit it drives to is hit;
+//  * the gripper (S3): the servo pin is LOW at boot and gets no LEDC signal until the first GRIP, which sets the channel up,
+//    loads the first pulse width and only then attaches the pin.
 // Built by tools/run_host_tests.sh together with the real src/main.cpp and lib/chessbot_core.
 #include <unity.h>
 
@@ -28,6 +30,7 @@ using chessbot::pins::kL298In1;
 using chessbot::pins::kL298In2;
 using chessbot::pins::kLimitBottom;
 using chessbot::pins::kLimitTop;
+using chessbot::pins::kServoPwm;
 using chessbot::pins::kTb6600Ena1;
 using chessbot::pins::kTb6600Ena2;
 
@@ -70,8 +73,9 @@ void boot_once() {
 
 void test_the_first_calls_of_setup_are_the_pin_levels_and_serial_comes_after() {
   boot_once();
-  // Five pins (two TB6600 ENA, three L298), each "level then output": ten events before any Serial or library call.
-  const size_t pin_events = 5 * 2;
+  // Six pins (two TB6600 ENA, three L298, the servo signal), each "level then output": twelve events before any Serial or
+  // library call.
+  const size_t pin_events = 6 * 2;
   TEST_ASSERT_TRUE(g_boot_log.size() >= pin_events);
   for (size_t i = 0; i < pin_events; ++i) {
     TEST_ASSERT_TRUE(g_boot_log[i].rfind("serial", 0) != 0);
@@ -98,11 +102,13 @@ void test_tb6600_ena_pins_are_driven_high_and_z_motor_pins_low() {
   TEST_ASSERT_EQUAL_STRING(m(kL298In1).c_str(), g_boot_log[7].c_str());
   TEST_ASSERT_EQUAL_STRING(w(kL298In2, LOW).c_str(), g_boot_log[8].c_str());
   TEST_ASSERT_EQUAL_STRING(m(kL298In2).c_str(), g_boot_log[9].c_str());
+  TEST_ASSERT_EQUAL_STRING(w(kServoPwm, LOW).c_str(), g_boot_log[10].c_str());  // the servo signal: LOW, no pulse
+  TEST_ASSERT_EQUAL_STRING(m(kServoPwm).c_str(), g_boot_log[11].c_str());
 }
 
 void test_each_pin_level_is_written_before_the_pin_becomes_an_output() {
   boot_once();
-  const uint8_t pins[] = {kTb6600Ena1, kTb6600Ena2, kL298Ena, kL298In1, kL298In2};
+  const uint8_t pins[] = {kTb6600Ena1, kTb6600Ena2, kL298Ena, kL298In1, kL298In2, kServoPwm};
   for (uint8_t pin : pins) {
     const size_t mode = index_of(g_boot_log, m(pin));
     TEST_ASSERT_TRUE(mode > 0 && mode < g_boot_log.size());
@@ -140,7 +146,7 @@ void test_the_joint_steppers_are_connected_right_after_the_pin_levels_and_never_
   for (size_t i = 0; i < expected.size(); ++i) {
     TEST_ASSERT_EQUAL_STRING(expected[i].c_str(), library_calls[i].c_str());
   }
-  TEST_ASSERT_TRUE(index_of(g_boot_log, "fas.init") >= 10);  // after the five pins (two events each)
+  TEST_ASSERT_TRUE(index_of(g_boot_log, "fas.init") >= 12);  // after the six pins (two events each)
   TEST_ASSERT_TRUE(index_of(g_boot_log, "fas.init") < index_of(g_boot_log, "serial.begin " + std::to_string(chessbot::config::kBaudRate)));
 }
 
@@ -150,7 +156,7 @@ void test_nothing_is_sent_at_boot_and_only_the_known_pins_and_peripherals_are_to
   for (const std::string& event : g_boot_log) {
     if (event.rfind("serial", 0) == 0 || event.rfind("fas", 0) == 0 || event.rfind("ledc", 0) == 0 || event.rfind("isr", 0) == 0) continue;
     bool known = event == "mode " + std::to_string(kLimitTop) + " input" || event == "mode " + std::to_string(kLimitBottom) + " input";
-    for (uint8_t pin : {kTb6600Ena1, kTb6600Ena2, kL298Ena, kL298In1, kL298In2}) {
+    for (uint8_t pin : {kTb6600Ena1, kTb6600Ena2, kL298Ena, kL298In1, kL298In2, kServoPwm}) {
       known = known || event.find(" " + std::to_string(pin) + " ") != std::string::npos || event == m(pin);
     }
     if (!known) TEST_FAIL_MESSAGE(event.c_str());
@@ -165,7 +171,7 @@ void test_the_z_pwm_channel_and_the_limit_switch_interrupts_are_set_up_after_the
   const size_t attach = index_of(g_boot_log, "ledc.attach " + std::to_string(kL298Ena) + " " + channel);
   TEST_ASSERT_TRUE(setup_event < g_boot_log.size());
   TEST_ASSERT_TRUE(attach == setup_event + 1);  // the pin is handed to LEDC right after the channel is configured
-  TEST_ASSERT_TRUE(setup_event >= 10);          // after the five pin levels (two events each)
+  TEST_ASSERT_TRUE(setup_event >= 12);          // after the six pin levels (two events each)
   TEST_ASSERT_TRUE(setup_event > index_of(g_boot_log, "fas.init"));
   // No duty is written at boot: a duty of 0 keeps ENA LOW, so Z cannot move before a command.
   TEST_ASSERT_TRUE(index_of(g_boot_log, "ledc.write " + channel + " 0") == g_boot_log.size());
@@ -179,9 +185,23 @@ void test_the_z_pwm_channel_and_the_limit_switch_interrupts_are_set_up_after_the
   // The Z servo-free LEDC timer rule: channel c uses timer (c / 2) % 4, and the servo's channel (2) must not share it.
   TEST_ASSERT_TRUE((chessbot::config::kZMotorLedcChannel / 2) % 4 != (chessbot::config::kServoLedcChannel / 2) % 4);
   // The Z pins stay LOW after the boot levels: nothing writes them again before a command.
-  for (size_t i = 10; i < g_boot_log.size(); ++i) {
+  for (size_t i = 12; i < g_boot_log.size(); ++i) {
     for (uint8_t pin : {kL298Ena, kL298In1, kL298In2}) TEST_ASSERT_TRUE(g_boot_log[i].rfind("write " + std::to_string(pin) + " ", 0) != 0);
   }
+}
+
+// SPEC 10.2: the servo gets no pulse before the first GRIP. At boot only the pin is driven LOW; no LEDC call names the
+// servo channel, and the servo pin is not attached to LEDC.
+void test_the_servo_gets_no_pulse_at_boot_and_its_pin_is_not_attached_to_ledc() {
+  boot_once();
+  const std::string channel = std::to_string(chessbot::config::kServoLedcChannel);
+  for (const std::string& event : g_boot_log) {
+    TEST_ASSERT_TRUE(event.rfind("ledc.setup " + channel + " ", 0) != 0);
+    TEST_ASSERT_TRUE(event.rfind("ledc.write " + channel + " ", 0) != 0);
+    TEST_ASSERT_TRUE(event.rfind("ledc.attach " + std::to_string(kServoPwm) + " ", 0) != 0);
+  }
+  TEST_ASSERT_TRUE(!g_servo_started);
+  TEST_ASSERT_EQUAL_INT(LOW, host_arduino::pin_levels()[kServoPwm]);
 }
 
 void test_a_session_gets_the_exact_replies() {
@@ -613,6 +633,94 @@ void test_the_loop_polls_z_and_sends_done_and_the_alarms() {
   Serial.tx.clear();
 }
 
+// ---- the gripper (S3) -------------------------------------------------------------------------------------------
+
+namespace {
+std::vector<std::string> servo_events() {
+  std::vector<std::string> found;
+  const std::string channel = std::to_string(chessbot::config::kServoLedcChannel);
+  for (const std::string& event : host_arduino::log()) {
+    if (event.rfind("ledc.setup " + channel + " ", 0) == 0 || event.rfind("ledc.write " + channel + " ", 0) == 0 ||
+        event.rfind("ledc.attach " + std::to_string(kServoPwm) + " ", 0) == 0) {
+      found.push_back(event);
+    }
+  }
+  return found;
+}
+}  // namespace
+
+void test_the_first_grip_sets_the_channel_up_loads_the_pulse_and_only_then_attaches_the_pin() {
+  boot_once();
+  Serial.type("ENABLE\nRESET\n");
+  loop();
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("GRIP S=90\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\n", Serial.tx.c_str());
+  const std::string channel = std::to_string(chessbot::config::kServoLedcChannel);
+  const chessbot::ServoConfig servo = chessbot::ServoConfig::from_project();
+  const std::vector<std::string> expected = {
+      "ledc.setup " + channel + " " + std::to_string(chessbot::config::kServoPwmHz) + " " +
+          std::to_string(chessbot::config::kServoPwmResolutionBits),
+      "ledc.write " + channel + " " + std::to_string(servo.duty_ticks(90.0)),
+      "ledc.attach " + std::to_string(kServoPwm) + " " + channel,
+  };
+  const std::vector<std::string> events = servo_events();
+  TEST_ASSERT_EQUAL_INT(expected.size(), events.size());
+  for (size_t i = 0; i < expected.size(); ++i) TEST_ASSERT_EQUAL_STRING(expected[i].c_str(), events[i].c_str());
+  TEST_ASSERT_TRUE(g_servo_started);
+  // The servo never shares a channel or a timer with the Z motor, and nothing about the Z axis or the joints changed.
+  for (const std::string& event : host_arduino::log()) {
+    TEST_ASSERT_TRUE(event.rfind("ledc.write " + std::to_string(chessbot::config::kZMotorLedcChannel) + " ", 0) != 0);
+    TEST_ASSERT_TRUE(event.rfind("fas", 0) != 0);
+  }
+}
+
+void test_a_later_grip_only_changes_the_duty_and_an_out_of_range_grip_touches_nothing() {
+  boot_once();
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("GRIP S=45\n");
+  loop();
+  const std::string channel = std::to_string(chessbot::config::kServoLedcChannel);
+  const chessbot::ServoConfig servo = chessbot::ServoConfig::from_project();
+  std::vector<std::string> events = servo_events();
+  TEST_ASSERT_EQUAL_INT(1, events.size());
+  TEST_ASSERT_EQUAL_STRING(("ledc.write " + channel + " " + std::to_string(servo.duty_ticks(45.0))).c_str(), events[0].c_str());
+  // Out of range (the protocol range is 0 to 180, the servo range is a setting inside it): error:2, no pulse change.
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("GRIP S=181\nGRIP S=-1\nGRIP\nGRIP S=abc\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("error:2\nerror:2\nerror:2\nerror:2\n", Serial.tx.c_str());
+  TEST_ASSERT_TRUE(servo_events().empty());
+}
+
+void test_grip_needs_neither_drivers_nor_homing_and_is_refused_in_an_estop() {
+  boot_once();
+  Serial.type("DISABLE\n");  // drivers off and not homed: the gripper is not a joint
+  loop();
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("GRIP S=10\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\n", Serial.tx.c_str());
+  TEST_ASSERT_EQUAL_INT(1, servo_events().size());
+  Serial.tx.clear();
+  Serial.type("ESTOP\n");
+  loop();
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("GRIP S=20\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("error:5\n", Serial.tx.c_str());
+  TEST_ASSERT_TRUE(servo_events().empty());
+  Serial.tx.clear();
+  Serial.type("RESET\nENABLE\n");  // leave the device enabled for later tests
+  loop();
+}
+
 void test_the_project_default_is_the_spec_behaviour_a_move_needs_homing() {
   TEST_ASSERT_TRUE(!chessbot::config::kBenchMoveWithoutHoming);
 }
@@ -626,6 +734,7 @@ int main(int, char**) {
   RUN_TEST(test_the_joint_steppers_are_connected_right_after_the_pin_levels_and_never_get_an_ena_pin);
   RUN_TEST(test_nothing_is_sent_at_boot_and_only_the_known_pins_and_peripherals_are_touched);
   RUN_TEST(test_the_z_pwm_channel_and_the_limit_switch_interrupts_are_set_up_after_the_pin_levels_and_drive_nothing);
+  RUN_TEST(test_the_servo_gets_no_pulse_at_boot_and_its_pin_is_not_attached_to_ledc);
   RUN_TEST(test_a_session_gets_the_exact_replies);
   RUN_TEST(test_the_ena_pins_follow_enable_and_disable_and_estop_never_touches_them);
   RUN_TEST(test_in_an_estop_disable_drives_the_ena_pins_low_and_enable_does_not_touch_them);
@@ -643,6 +752,9 @@ int main(int, char**) {
   RUN_TEST(test_estop_and_reset_brake_z_through_the_pins_and_disable_leaves_z_alone);
   RUN_TEST(test_the_limit_switch_interrupt_makes_in1_equal_in2_only_for_the_limit_the_motor_drives_to);
   RUN_TEST(test_the_loop_polls_z_and_sends_done_and_the_alarms);
+  RUN_TEST(test_the_first_grip_sets_the_channel_up_loads_the_pulse_and_only_then_attaches_the_pin);
+  RUN_TEST(test_a_later_grip_only_changes_the_duty_and_an_out_of_range_grip_touches_nothing);
+  RUN_TEST(test_grip_needs_neither_drivers_nor_homing_and_is_refused_in_an_estop);
   RUN_TEST(test_the_project_default_is_the_spec_behaviour_a_move_needs_homing);
   return UNITY_END();
 }
