@@ -1,10 +1,11 @@
-// Stages 4a and 4b-1 (S1, S2): serial commands, joint motion and the Z axis. docs/SPEC.md sections 4.2, 4.3, 5, 10.2.
+// Stages 4a, 4b-1 and 4b-2 (S1 to S3): serial commands, joint motion, the Z axis and the gripper. docs/SPEC.md sections
+// 4.2, 4.3, 5, 10.2.
 //
-// Handles INFO, PING, ENABLE, DISABLE, ESTOP, RESET (4a), MOVE, ACCEL, WAIT, POS (S1) and ZUP, ZDOWN, ZSTOP (S2); every
-// other command parses and answers error:1 until its stage (see lib/chessbot_core/src/command_processor.cpp). The two
-// joints are driven by FastAccelStepper 0.33.14. Z is a DC motor on an L298: IN1 / IN2 are plain GPIOs and ENA is one
-// LEDC channel (its own timer, not the servo's); the two limit switches are read by an interrupt that stops the motor.
-// No servo or ADS1115 code exists yet.
+// Handles INFO, PING, ENABLE, DISABLE, ESTOP, RESET (4a), MOVE, ACCEL, WAIT, POS (S1), ZUP, ZDOWN, ZSTOP (S2) and GRIP
+// (S3); every other command parses and answers error:1 until its stage (see lib/chessbot_core/src/command_processor.cpp).
+// The two joints are driven by FastAccelStepper 0.33.14. Z is a DC motor on an L298: IN1 / IN2 are plain GPIOs and ENA is
+// one LEDC channel (its own timer, not the servo's); the two limit switches are read by an interrupt that stops the motor.
+// The servo has its own LEDC channel and timer and gets NO pulse until the first GRIP. No ADS1115 code exists yet.
 //
 // The TB6600 ENA pins are NOT given to the library: FastAccelStepper::setEnablePin() drives the pin to the disabled
 // level when it is called (0.33.14 source), which would release a joint at boot. This file drives ENA itself and only
@@ -53,10 +54,32 @@ void drive_z_motor_pins_idle() {
 // SPEC 10.2 "Boot": the very first thing setup() does. TB6600 ENA pins HIGH = drivers enabled, so the
 // motors hold position (SPEC 4.3: HIGH or floating = enabled). The Z motor pins are LOW, so Z cannot move
 // before a command arrives. No pulse is emitted at boot: the steppers are connected right after this, and only a
-// MOVE makes them step.
+// MOVE makes them step. The servo signal pin is driven LOW and kept as a plain output: a servo that sees no pulse holds
+// no position and does not twitch (SPEC 10.2; see set_servo_duty() below for how the first GRIP starts the signal).
 void hold_boot_levels() {
   write_drivers_enable(true);
   drive_z_motor_pins_idle();
+  drive_pin(chessbot::pins::kServoPwm, LOW);
+}
+
+// ---- Gripper servo (SPEC 4.2, 10.2) ---------------------------------------------------------------------------------------
+
+// False until the first GRIP: the LEDC channel is not set up and the pin is not attached to it, so no pulse exists.
+bool g_servo_started = false;
+
+// The first call sets the channel up, loads the first pulse width into it and ONLY THEN attaches the pin: from the first
+// edge the signal already has the wanted width, so the servo never sees a stray pulse (no twitch at power-up, and none
+// at the first GRIP either). Later calls only change the duty. ledcSetup() uses the servo's own channel and timer.
+void write_servo_duty(uint32_t duty_ticks) {
+  const uint8_t channel = chessbot::config::kServoLedcChannel;
+  if (!g_servo_started) {
+    ledcSetup(channel, chessbot::config::kServoPwmHz, chessbot::config::kServoPwmResolutionBits);
+    ledcWrite(channel, duty_ticks);
+    ledcAttachPin(chessbot::pins::kServoPwm, channel);
+    g_servo_started = true;
+    return;
+  }
+  ledcWrite(channel, duty_ticks);
 }
 
 // ---- Z axis: L298 and the limit switches (SPEC 4.3, 10.2) ---------------------------------------------------------------
@@ -119,7 +142,7 @@ void drive_z_pins(ZDrive drive, uint8_t duty_percent) {
   g_z_pins = drive;
 }
 
-// The Z PWM channel (own channel and timer; the servo gets another in a later stage) and the two limit-switch inputs with
+// The Z PWM channel (own channel and timer; the servo has another one) and the two limit-switch inputs with
 // their interrupts. Called right after the joint steppers are connected; the L298 pins are already LOW (boot levels), and
 // a duty of 0 keeps ENA LOW, so Z cannot move.
 void connect_z_axis() {
@@ -212,6 +235,7 @@ class BoardHardware : public HardwareOps {
   int32_t joint_steps_issued(uint8_t joint) override { return g_joint[joint] != nullptr ? g_joint[joint]->getCurrentPosition() : 0; }
 
   void drive_z(ZDrive drive, uint8_t duty_percent) override { drive_z_pins(drive, duty_percent); }
+  void set_servo_duty(uint32_t duty_ticks) override { write_servo_duty(duty_ticks); }
   bool limit_actuated(ZLimit limit) override {
     return limit_pin_actuated(limit == ZLimit::kTop ? chessbot::pins::kLimitTop : chessbot::pins::kLimitBottom);
   }

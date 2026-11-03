@@ -43,6 +43,10 @@ assumed:
   - electrical.z_axis.reverse_settle_ms
   - electrical.servo.ledc_channel
   - electrical.servo.pwm_resolution_bits
+  - electrical.servo.pulse_at_0_deg_us
+  - electrical.servo.pulse_at_180_deg_us
+  - electrical.servo.angle_min_deg
+  - electrical.servo.angle_max_deg
   - motion.max_speed_deg_s
   - motion.max_accel_deg_s2
   - motion.direction_change_delay_us
@@ -244,10 +248,14 @@ electrical:
     model: SG90
     # servo PWM frequency
     pwm_frequency_hz: 50
-    # pulse width at 0 degrees
+    # pulse width at 0 degrees (the lower pulse limit: the servo is never driven with a shorter pulse)
     pulse_at_0_deg_us: 500
-    # pulse width at 180 degrees
+    # pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse)
     pulse_at_180_deg_us: 2500
+    # smallest GRIP angle the firmware accepts (a GRIP below it is error:2); the gripper may hit its mechanical stop before 0
+    angle_min_deg: 0.0
+    # largest GRIP angle the firmware accepts (a GRIP above it is error:2); the gripper may hit its mechanical stop before 180
+    angle_max_deg: 180.0
     # PWM resolution of the servo LEDC channel
     pwm_resolution_bits: 16
     # LEDC channel of the servo PWM (must use a different timer than the Z motor)
@@ -315,7 +323,7 @@ motion:
 # ---- Firmware identity ---------------------------------------------------------------------------------------------
 firmware:
   # FW= of the INFO reply: one token, no spaces, no '='
-  version: "4b1-s2"
+  version: "4b2-s3"
 
 # ---- PC side: Robot Commander (SPEC 5.3, 6.4); null = no value yet, the Commander then refuses to be built ---------
 commander:

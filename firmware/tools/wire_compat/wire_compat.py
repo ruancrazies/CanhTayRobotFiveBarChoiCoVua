@@ -96,11 +96,15 @@ MOVE_LINE = "MOVE A=90 B=45 F=20"
 OUT_OF_RANGE_LINES = ("MOVE A=1 B=45 F=20", "MOVE A=90 B=45 F=31", "MOVE A=90 B=122.5 F=20", "ACCEL S=61")
 # Well-formed lines of the commands the model only gates (MOVE and every form of HOME).
 GATED_LINES = frozenset({MOVE_LINE, "HOME", "HOME Z", "HOME AB", "HOME Z AB"})
+# GRIP (stage 4b-2 S3), typed out: ok at once in range, error:2 outside the servo range 0..180 of settings.yaml, never gated
+# by the drivers or by homing; in an ESTOP an in-range GRIP is error:5 and an out-of-range one is still error:2.
+GRIP_OK_LINES = ("GRIP S=0", "GRIP S=90", "GRIP S=45.5", "GRIP S=180")
+GRIP_OUT_OF_RANGE_LINES = ("GRIP S=181", "GRIP S=-1", "GRIP S=180.5")
 # Lines that are valid for the parser and that the model answers only through the gates.
 VALID_OTHER_LINES = GATED_LINES
 
 # The lines the exhaustive scripts are built from. "FOO" is an unknown command, "PING x" a bad parameter.
-ALPHABET = ("INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", MOVE_LINE, "FOO", "PING x", "")
+ALPHABET = ("INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", MOVE_LINE, "GRIP S=90", "FOO", "PING x", "")
 
 # The driver-gate scripts: a prelude, then one line. Every prelude is a list of lines of the shared subset.
 GATE_PRELUDES: dict[str, tuple[str, ...]] = {
@@ -110,11 +114,11 @@ GATE_PRELUDES: dict[str, tuple[str, ...]] = {
     "estop+disabled": ("ESTOP", "DISABLE"),
     "disabled, enabled again": ("DISABLE", "ENABLE"),
 }
-GATE_LINES = (*sorted(GATED_LINES), "MOVE A=1", "HOME x", *OUT_OF_RANGE_LINES)
+GATE_LINES = (*sorted(GATED_LINES), "MOVE A=1", "HOME x", *OUT_OF_RANGE_LINES, *GRIP_OK_LINES, *GRIP_OUT_OF_RANGE_LINES)
 
 BRINGUP_SESSION = (
     "INFO", "PING", "ENABLE", "DISABLE", "ENABLE", "ESTOP", MOVE_LINE, "ENABLE", "DISABLE", "ESTOP",
-    "PING", "INFO", "RESET", "ENABLE", "FOO", "ping", "PING x", "GRIP S=181", "",
+    "PING", "INFO", "RESET", "ENABLE", "FOO", "ping", "PING x", "GRIP S=181", "GRIP S=90", "",
 )
 
 
@@ -185,6 +189,10 @@ def model_transcript(script: Sequence[str], firmware_version: str) -> Transcript
             estop, replies = False, ("ok",)  # RESET leaves the drivers as they are
         elif words[0] not in COMMANDS:
             replies = ("error:1",)
+        elif line in GRIP_OK_LINES:
+            replies = ("error:5",) if estop else ("ok",)  # no driver gate, no homed gate
+        elif line in GRIP_OUT_OF_RANGE_LINES:
+            replies = ("error:2",)  # check 2 comes before the ESTOP check
         elif line in VALID_OTHER_LINES:
             # A well-formed MOVE / HOME: only the gates are modelled. The homed flag is never set in these scripts and
             # the queue is never full, so a MOVE is always refused by one of them; HOME may pass (a stub on the firmware).
@@ -377,8 +385,10 @@ def check_driver_gate(prelude_name: str, line: str, firmware: Transcript, simula
     drivers = before.drivers if before is not None else True
     estop = before.estop if before is not None else False
     words = line.split()
-    if line not in GATED_LINES:  # a bad line: the parse checks (1, 2) come before every gate
-        expected: Optional[str] = "error:2"
+    if line in GRIP_OK_LINES:  # GRIP has no driver gate and no homed gate: ok, or error:5 in an ESTOP
+        expected: Optional[str] = "error:5" if estop else "ok"
+    elif line not in GATED_LINES:  # a bad line: the parse checks (1, 2) come before every gate
+        expected = "error:2"
     else:
         expected = model_gate_reply(words, drivers, estop, False, False)
     where = f"{line!r} after {prelude_name}"

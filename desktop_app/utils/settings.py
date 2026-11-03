@@ -53,6 +53,8 @@ _UINT16_MAX = 65535
 _UINT32_MAX = 4294967295
 _MAX_SINGULARITY_MARGIN_DEG = 90.0  # the margin mu lives in [0, 90)
 _RESERVE_PIECE_SYMBOLS = frozenset({"Q", "R", "B", "N"})  # the only pieces a pawn can promote to
+_US_PER_S = 1000000.0  # unit conversion: microseconds in a second (the PWM period of the servo)
+_SERVO_SPAN_DEG = 180.0  # the servo pulses map 0 to 180 degrees (the keys pulse_at_0_deg_us / pulse_at_180_deg_us)
 _MS_PER_S = 1000.0  # unit conversion: settings.yaml holds milliseconds, the PC code works in seconds
 _ENGINE_MODE_KEYS = ("beginner", "amateur", "player", "master", "grandmaster")
 _UCI_OPTIONS_PATHS = ("engine.default_options",)  # plus every ``engine.modes.<mode>.options``
@@ -411,6 +413,8 @@ class ServoConfig:
     pwm_frequency_hz: int
     pulse_at_0_deg_us: int
     pulse_at_180_deg_us: int
+    angle_min_deg: float
+    angle_max_deg: float
     pwm_resolution_bits: int
     ledc_channel: int
     separate_5v_supply: bool
@@ -422,6 +426,17 @@ class ServoConfig:
         if not self.pulse_at_0_deg_us < self.pulse_at_180_deg_us:
             raise ConfigError("electrical.servo: pulse_at_0_deg_us must be < pulse_at_180_deg_us")
         _within("electrical.servo", "pulse_at_180_deg_us", self.pulse_at_180_deg_us, 1, _UINT16_MAX)
+        period_us = _US_PER_S / self.pwm_frequency_hz
+        if not self.pulse_at_180_deg_us < period_us:
+            raise ConfigError(
+                f"electrical.servo: pulse_at_180_deg_us ({self.pulse_at_180_deg_us}) must be shorter than the PWM period "
+                f"({period_us:g} us at {self.pwm_frequency_hz} Hz)"
+            )
+        if not 0 <= self.angle_min_deg < self.angle_max_deg <= _SERVO_SPAN_DEG:
+            raise ConfigError(
+                "electrical.servo: need 0 <= angle_min_deg < angle_max_deg <= 180 (the pulses map 0 to 180 degrees), got "
+                f"{self.angle_min_deg!r} and {self.angle_max_deg!r}"
+            )
         _within("electrical.servo", "pwm_resolution_bits", self.pwm_resolution_bits, 1, _ESP32_LEDC_MAX_RESOLUTION_BITS)
         _within("electrical.servo", "ledc_channel", self.ledc_channel, 0, _ESP32_LEDC_CHANNELS - 1)
 

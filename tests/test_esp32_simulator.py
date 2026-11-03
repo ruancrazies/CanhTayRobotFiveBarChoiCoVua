@@ -390,6 +390,39 @@ def test_grip_with_z_not_at_bottom_is_recorded_as_a_violation() -> None:
     assert bench.sim.violations == ["GRIP with Z TOP"]
 
 
+def test_the_servo_gets_no_pulse_until_the_first_accepted_grip() -> None:
+    bench = Bench(servo_angle_range_deg=(10.0, 170.0))
+    assert not bench.sim.servo_active  # power-up: no pulse, no twitch (SPEC 10.2)
+    assert bench.send("GRIP S=5") == ["error:2"] and not bench.sim.servo_active  # a refused GRIP starts nothing
+    assert bench.send("GRIP S=45") == ["ok"] and bench.sim.servo_active and bench.sim.grip_deg == 45.0
+    assert bench.send("RESET") == ["ok"] and bench.sim.servo_active  # nothing but a power cycle turns the servo off again
+
+
+def test_grip_outside_the_servo_range_is_error_2_and_the_range_is_inclusive() -> None:
+    bench = Bench(servo_angle_range_deg=(10.0, 170.0))
+    assert bench.send("GRIP S=9.9", "GRIP S=170.1", "GRIP S=0", "GRIP S=180") == ["error:2"] * 4
+    assert bench.send("GRIP S=10", "GRIP S=170") == ["ok", "ok"]
+    assert bench.sim.grip_deg == 170.0
+
+
+def test_grip_needs_no_drivers_and_no_homing_and_error_2_comes_before_error_5() -> None:
+    bench = Bench(servo_angle_range_deg=(10.0, 170.0))
+    assert bench.send("DISABLE") == ["ok"]  # drivers off, not homed
+    assert bench.send("GRIP S=90") == ["ok"]
+    bench.send("ESTOP")
+    assert bench.lines() == []
+    assert bench.send("GRIP S=90") == ["error:5"]
+    assert bench.send("GRIP S=5") == ["error:2"]  # check 2 comes before check 3 (SPEC 5.2)
+
+
+def test_the_simulator_takes_the_servo_range_from_settings_yaml() -> None:
+    servo = get_settings().electrical.servo
+    assert SimConfig.from_settings(z_travel_s=1.0, home_joints_s=0.1, initial_joint_deg=(0.0, 0.0)).servo_angle_range_deg == (
+        servo.angle_min_deg,
+        servo.angle_max_deg,
+    )
+
+
 def test_z_timeout_alarm_fires_after_the_factor_times_the_travel_and_not_before() -> None:
     bench = Bench()
     bench.sim.inject_z_stall()

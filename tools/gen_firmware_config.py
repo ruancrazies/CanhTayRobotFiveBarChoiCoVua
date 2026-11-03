@@ -126,6 +126,8 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
             Constant("kServoPwmResolutionBits", "uint8_t", "electrical.servo.pwm_resolution_bits"),
             Constant("kServoPulseMinUs", "uint16_t", "electrical.servo.pulse_at_0_deg_us"),
             Constant("kServoPulseMaxUs", "uint16_t", "electrical.servo.pulse_at_180_deg_us"),
+            Constant("kServoAngleMinDeg", "float", "electrical.servo.angle_min_deg"),
+            Constant("kServoAngleMaxDeg", "float", "electrical.servo.angle_max_deg"),
         ),
     ),
     (

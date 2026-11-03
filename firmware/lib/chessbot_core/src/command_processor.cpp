@@ -9,10 +9,12 @@ using protocol::AlarmCode;
 using protocol::Cmd;
 using protocol::ErrorCode;
 
-CommandProcessor::CommandProcessor(ResponseSink* sink, HardwareOps* hardware, const MotionConfig& motion, const ZConfig& z)
+CommandProcessor::CommandProcessor(ResponseSink* sink, HardwareOps* hardware, const MotionConfig& motion, const ZConfig& z,
+                                   const ServoConfig& servo)
     : sink_(sink),
       hardware_(hardware),
       motion_(motion),
+      servo_(servo),
       z_axis_(z),
       z_applied_drive_(ZDrive::kCoast),  // the boot state of the pins: every L298 pin LOW (SPEC 10.2)
       z_applied_duty_(0),
@@ -107,7 +109,9 @@ void CommandProcessor::handle_line(const char* line, uint32_t now_ms) {
     case Cmd::kPOS:
       do_pos();
       return;
-    // Not implemented yet: parsed above, answered error:1 until their stage (HOME and GRIP later).
+    case Cmd::kGRIP:
+      do_grip(command);
+      return;
     case Cmd::kZUP:
       do_z_move(true, now_ms);
       return;
@@ -117,8 +121,8 @@ void CommandProcessor::handle_line(const char* line, uint32_t now_ms) {
     case Cmd::kZSTOP:
       do_zstop();
       return;
+    // Not implemented yet: parsed above, answered error:1 until its stage (HOME).
     case Cmd::kHOME:
-    case Cmd::kGRIP:
     case Cmd::kCount:
       send_error(ErrorCode::kUNRECOGNIZED);
       return;
@@ -141,6 +145,8 @@ bool CommandProcessor::in_range(const Command& command) {
            motion_.accel_allowed(accel_deg_s2_);  // an undecided acceleration ceiling (null) refuses every MOVE
   } else if (command.id == Cmd::kACCEL) {
     fine = motion_.accel_allowed(command.value("S"));
+  } else if (command.id == Cmd::kGRIP) {
+    fine = servo_.angle_allowed(command.value("S"));
   }
   if (!fine) {
     send_error(ErrorCode::kBAD_PARAMETER);
@@ -351,6 +357,14 @@ void CommandProcessor::do_z_move(bool toward_top, uint32_t now_ms) {
 void CommandProcessor::do_zstop() {
   z_axis_.stop();
   apply_z_drive();
+  send_ok();
+}
+
+// GRIP: ok at once (the servo gives no feedback; the PC waits the settle time, commander.grip_settle_ms). Allowed in
+// every state except ESTOP and needs neither the drivers nor homing: the gripper is not a joint. Z is not checked
+// either: the PC sequences GRIP with Z down. Out-of-range angles were refused in check 2 (in_range).
+void CommandProcessor::do_grip(const Command& command) {
+  hardware_->set_servo_duty(servo_.duty_ticks(command.value("S")));
   send_ok();
 }
 

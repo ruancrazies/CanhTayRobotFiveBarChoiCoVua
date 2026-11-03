@@ -92,6 +92,7 @@ class SimConfig:
     joint_limits_deg: Optional[JointLimits]  # None: no joint limit is modelled (motion.joint_limits)
     max_speed_deg_s: Optional[float]  # F above it is error:2; None: no ceiling is modelled (motion.max_speed_deg_s)
     max_accel_deg_s2: Optional[float]  # ACCEL S above it is error:2; None: no ceiling is modelled (motion.max_accel_deg_s2)
+    servo_angle_range_deg: tuple[float, float]  # GRIP S outside it is error:2 (electrical.servo.angle_min_deg / angle_max_deg)
     bench_move_without_homing: bool  # BENCH ONLY: a MOVE needs no homed flag (motion.bench_move_without_homing)
     initial_z: ZState  # simulator.initial_z
     firmware_version: str  # simulator.firmware_version
@@ -174,6 +175,7 @@ class SimConfig:
             # A ceiling that is null in settings.yaml is not modelled (None); the firmware refuses every MOVE then.
             max_speed_deg_s=cfg.motion.max_speed_deg_s,
             max_accel_deg_s2=cfg.motion.max_accel_deg_s2,
+            servo_angle_range_deg=(cfg.electrical.servo.angle_min_deg, cfg.electrical.servo.angle_max_deg),
             bench_move_without_homing=cfg.motion.bench_move_without_homing,
             initial_z=ZState(sim.initial_z),
             firmware_version=sim.firmware_version,
@@ -276,6 +278,7 @@ class Esp32Simulator:
         self._waiters = 0  # WAIT commands that still owe a ``done``
         self._accel = 0.0
         self._grip_deg = 0.0
+        self._servo_active = False  # the servo gets no pulse until the first accepted GRIP (SPEC 10.2)
         self._drivers_enabled = True  # at boot the pins float, so the drivers are enabled (SPEC 10.2)
         self._estop = False
         self._latched: list[AlarmCode] = []
@@ -337,6 +340,11 @@ class Esp32Simulator:
     @property
     def grip_deg(self) -> float:
         return self._grip_deg
+
+    @property
+    def servo_active(self) -> bool:
+        """False until the first accepted GRIP: before it the servo gets no pulse at all (no twitch at boot)."""
+        return self._servo_active
 
     @property
     def drivers_enabled(self) -> bool:
@@ -532,8 +540,11 @@ class Esp32Simulator:
         return command.name == _HOME and self._wants(command)[1]
 
     def _gate_out_of_limits(self, command: Command, _now: float) -> bool:
-        """Check 2 beyond the decoder (SPEC 5.2): the joint soft limits, the speed and the acceleration ceilings."""
+        """Check 2 beyond the decoder (SPEC 5.2): the joint soft limits, the speed and acceleration ceilings, the servo range."""
         config = self.config
+        if command.name == CommandName.GRIP.value:
+            low, high = config.servo_angle_range_deg
+            return not low <= float(command.params["S"]) <= high
         if command.name == CommandName.ACCEL.value:
             return config.max_accel_deg_s2 is not None and float(command.params["S"]) > config.max_accel_deg_s2
         if command.name != _MOVE:
@@ -603,6 +614,7 @@ class Esp32Simulator:
         if self._z_state(now) is not ZState.BOTTOM:
             self.violations.append(f"GRIP with Z {self._z_state(now).value}")
         self._grip_deg = float(command.params["S"])
+        self._servo_active = True
         self.trace.append(TraceEvent("grip", self._joint_now(now), self._grip_deg))
         self._ok()
 
