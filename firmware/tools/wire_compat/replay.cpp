@@ -5,6 +5,11 @@
 // starts one with motion.bench_move_without_homing on. The line "@finish" is not a command: the (faked) joints
 // arrive at the targets they were started towards, Z arrives at the switch it drives to (unless "@zstall" was sent), time
 // runs on by FINISH_MS, and the core is polled (a WAIT may owe its done, a Z move its done or its timeout).
+// "@moment" lets 100 ms pass (a Z carriage that left its switch reads MID).
+// Sensors: a fake ADS1115 (healthy: Vdd 3.3 V, A1 at half of it, A0 at a quarter) sits behind the hardware, and the core's
+// sensor scanner is polled once per simulated millisecond. "@sensors" lets one second pass (a first reading is published),
+// "@sensorsilent" makes the chip stop answering and lets the no-answer time pass, "@sensorrange" puts an output at 1 % of Vdd
+// (r below the fault threshold) and lets a block of scans pass, "@sensorfix" makes the chip healthy again (RESET restarts the scanner).
 // The line "@zstall" makes the Z motor turn without ever reaching a switch (a stuck carriage). "@both" presses both limit
 // switches (the debounce window passes) and "@clear" puts the carriage back on the top switch alone.
 // stdout, per input line:
@@ -30,6 +35,54 @@ class PrintSink : public chessbot::ResponseSink {
   void write_line(const char* line) override { printf("< %s\n", line); }
 };
 
+// A fake ADS1115: a conversion started by a config write is ready at once; reading the config register says so (OS bit set).
+class FakeChip : public chessbot::I2cBus {
+ public:
+  static constexpr uint8_t kBeta = chessbot::config::kAdcChannelBeta;
+  static constexpr uint8_t kAlpha = chessbot::config::kAdcChannelAlpha;
+  static constexpr uint8_t kVdd = chessbot::config::kAdcChannelVdd;
+  static constexpr uint8_t kChannels = 4;
+  static constexpr uint8_t kRegisterConversion = 0;
+  static constexpr uint8_t kRegisterConfig = 1;
+  static constexpr unsigned kMuxShift = 12;
+  static constexpr unsigned kMuxMask = 7;
+  static constexpr unsigned kMuxSingleEndedBase = 4;  // MUX code 100 = AIN0 against GND
+  static constexpr uint16_t kOsBit = 0x8000;
+  static constexpr double kFullScaleV = 4.096;  // the PGA of settings.yaml (the replay asserts it below)
+  static constexpr double kCodes = 32768.0;
+  static constexpr double kRound = 0.5;
+
+  double volts[kChannels] = {0.0, 0.0, 0.0, 0.0};
+  bool present = true;
+
+  FakeChip() { healthy(); }
+  void healthy() {
+    present = true;
+    volts[kVdd] = 3.3;
+    volts[kAlpha] = volts[kVdd] / 2;  // r = 0.5
+    volts[kBeta] = volts[kVdd] / 4;   // r = 0.25
+  }
+  bool write_register(uint8_t, uint8_t reg, uint16_t value) override {
+    if (!present) return false;
+    if (reg == kRegisterConfig) {
+      const unsigned channel = ((value >> kMuxShift) & kMuxMask) - kMuxSingleEndedBase;
+      const double raw = volts[channel] / kFullScaleV * kCodes;
+      conversion_ = static_cast<uint16_t>(static_cast<int16_t>(raw + (raw >= 0 ? kRound : -kRound)));
+      config_ = static_cast<uint16_t>(value | kOsBit);
+    }
+    return true;
+  }
+  bool read_register(uint8_t, uint8_t reg, uint16_t* value) override {
+    if (!present) return false;
+    *value = reg == kRegisterConversion ? conversion_ : config_;
+    return true;
+  }
+
+ private:
+  uint16_t conversion_ = 0;
+  uint16_t config_ = kOsBit;
+};
+
 // Joints that move only when told: a started move keeps running until finish(); the steps issued stay where they
 // were until then (POS is compared after "@finish" only).
 class FakeHardware : public chessbot::HardwareOps {
@@ -51,6 +104,9 @@ class FakeHardware : public chessbot::HardwareOps {
     if (z_drive == chessbot::ZDrive::kLower) bottom_switch = true;
     if (z_drive == chessbot::ZDrive::kRaise) top_switch = true;
   }
+
+  FakeChip chip;
+  chessbot::I2cBus* i2c_bus() override { return &chip; }
 
   void set_drivers_enabled(bool) override {}
   void halt_motion_outputs() override { stop_joint_pulses(); }  // (the core brakes Z itself through drive_z)
@@ -81,6 +137,9 @@ class FakeHardware : public chessbot::HardwareOps {
   int32_t target_[chessbot::kJointCount] = {0, 0};
 };
 
+constexpr uint32_t kSensorStepMs = 1;  // the scanner is polled once per millisecond of simulated time
+constexpr uint32_t kSensorsMs = 1000;
+constexpr uint32_t kRangeMs = 1000;    // more than a block of scans at the rate of settings.yaml
 constexpr uint32_t kLineMs = 100;     // the clock advance of one command line (more than the debounce window)
 constexpr uint32_t kFinishStepMs = 100;
 constexpr int kFinishSteps = 100;     // "@finish" lets 10 s pass in steps: more than the Z timeout (1.5 x the full travel)
@@ -100,9 +159,15 @@ int main() {
   chessbot::CommandProcessor* processor = new chessbot::CommandProcessor(&sink, hardware, motion_config(bench));
   printf("FW %s\n", chessbot::config::kFirmwareVersion);
   uint32_t now = 0;
+  auto advance = [&](uint32_t ms) {  // time runs on; the sensor scanner takes its step every millisecond
+    for (uint32_t elapsed = 0; elapsed < ms; elapsed += kSensorStepMs) {
+      now += kSensorStepMs;
+      processor->poll_sensors(now);
+    }
+  };
   auto settle = [&]() {  // the debounce window passes with the top switch pressed
     processor->poll_z(now);
-    now += kLineMs;
+    advance(kLineMs);
     processor->poll_z(now);
   };
   settle();
@@ -129,22 +194,35 @@ int main() {
       for (int step = 0; step < kFinishSteps; ++step) {  // every queued MOVE runs to its end, as loop() would let them
         hardware->finish();
         hardware->arrive_z();
-        now += kFinishStepMs;
+        advance(kFinishStepMs);
         processor->poll_motion();
         processor->poll_z(now);
       }
     } else if (strcmp(buffer, "@zstall") == 0) {
       hardware->z_stuck = true;
+    } else if (strcmp(buffer, "@moment") == 0) {
+      advance(kLineMs);
+      processor->poll_z(now);
+    } else if (strcmp(buffer, "@sensors") == 0) {
+      advance(kSensorsMs);
+    } else if (strcmp(buffer, "@sensorsilent") == 0) {
+      hardware->chip.present = false;
+      advance(chessbot::config::kSensorNoAnswerMs + kLineMs);
+    } else if (strcmp(buffer, "@sensorrange") == 0) {
+      hardware->chip.volts[FakeChip::kAlpha] = hardware->chip.volts[FakeChip::kVdd] / 100;
+      advance(kRangeMs);
+    } else if (strcmp(buffer, "@sensorfix") == 0) {
+      hardware->chip.healthy();
     } else if (strcmp(buffer, "@both") == 0 || strcmp(buffer, "@clear") == 0) {
       const bool both = strcmp(buffer, "@both") == 0;
       hardware->top_switch = true;
       hardware->bottom_switch = both;
       for (int step = 0; step < 2; ++step) {  // the debounce window passes
-        now += kLineMs;
+        advance(kLineMs);
         processor->poll_z(now);
       }
     } else {
-      now += kLineMs;
+      advance(kLineMs);
       processor->handle_line(buffer, now);
       processor->poll_motion();
       processor->poll_z(now);

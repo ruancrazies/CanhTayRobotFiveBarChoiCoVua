@@ -46,6 +46,16 @@ assumed:
   - electrical.servo.pulse_at_180_deg_us
   - electrical.servo.angle_min_deg
   - electrical.servo.angle_max_deg
+  - electrical.ads1115.data_rate_sps
+  - electrical.ads1115.i2c_clock_hz
+  - electrical.ads1115.i2c_timeout_ms
+  - electrical.ads1115.no_answer_fault_ms
+  - electrical.as5600.joint1_alpha_k
+  - electrical.as5600.joint1_alpha_b_deg
+  - electrical.as5600.joint2_beta_k
+  - electrical.as5600.joint2_beta_b_deg
+  - electrical.as5600.average_samples
+  - electrical.as5600.vdd_min_v
   - motion.max_speed_deg_s
   - motion.max_accel_deg_s2
   - motion.direction_change_delay_us
@@ -189,8 +199,20 @@ electrical:
     address: 0x48
     # what the ADDR pin is wired to
     addr_pin_tied_to: GND
-    # PGA full scale (+/- this voltage)
+    # PGA full scale (+/- this voltage); one of 6.144, 4.096, 2.048, 1.024, 0.512, 0.256 (4.096 = PGA code 001)
     pga_full_scale_v: 4.096
+    # BENCH ONLY. false = the ADS1115 is never read: no !alarm:SENSOR_FAULT, SA and SB of POS stay 0, and a HOME that moves the
+    # joints is error:4 (it needs the AS5600 angles). Use it to bring up the joints, Z and the servo before the sensors are
+    # wired. true is the SPEC behaviour.
+    enabled: true
+    # conversion rate of the single-shot reads; one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second
+    data_rate_sps: 128
+    # I2C clock (D21 SDA, D22 SCL)
+    i2c_clock_hz: 100000
+    # longest a single I2C transaction may block the loop (the Wire timeout); keep it far below no_answer_fault_ms
+    i2c_timeout_ms: 5
+    # no completed conversion for this long (the chip does not answer, a wire is cut, the bus hangs) raises !alarm:SENSOR_FAULT
+    no_answer_fault_ms: 500
   as5600:
     # analog output mode
     output_mode: analog
@@ -210,10 +232,21 @@ electrical:
     r_fault_low: 0.02
     # r above this value raises !alarm:SENSOR_FAULT
     r_fault_high: 0.98
+    # lowest Vdd (ADS1115 A2) the firmware accepts; below it r = V_OUT / V_A2 means nothing and the read is a SENSOR_FAULT
+    vdd_min_v: 2.5
     # sensor system error, about +/- this angle: used only for lost-step detection and homing
     system_error_deg: 1.0
-    # per-sensor k and b of theta = k * r * 360 + b
-    calibration_file: data/calibration/encoder_calibration.json
+    # AS5600 #1 (alpha): theta = k * r * 360 + b. k scales (and may flip) the direction; calibration = edit k and b here,
+    # run python -m tools.gen_all and flash again (there is no protocol command for it)
+    joint1_alpha_k: 1.0
+    # AS5600 #1 (alpha): the offset b of theta = k * r * 360 + b
+    joint1_alpha_b_deg: 0.0
+    # AS5600 #2 (beta): theta = k * r * 360 + b (same rule as alpha)
+    joint2_beta_k: 1.0
+    # AS5600 #2 (beta): the offset b of theta = k * r * 360 + b
+    joint2_beta_b_deg: 0.0
+    # how many complete scans (A0, A1, A2) are averaged into one reading; a reading is published every this many scans
+    average_samples: 8
   z_axis:
     # Z motor driver
     driver: L298
@@ -315,7 +348,7 @@ motion:
 # ---- Firmware identity ---------------------------------------------------------------------------------------------
 firmware:
   # FW= of the INFO reply: one token, no spaces, no '='
-  version: "4b2-s3"
+  version: "4b3-s4"
 
 # ---- PC side: Robot Commander (SPEC 5.3, 6.4); null = no value yet, the Commander then refuses to be built ---------
 commander:

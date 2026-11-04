@@ -314,12 +314,17 @@ def test_main_cpp_has_no_number_of_its_own() -> None:
     assert "0x" not in _code_only(MAIN_CPP.read_text(encoding="utf-8"))
 
 
+# Data-sheet numbers that happen to equal a pin or a setting: the ADS1115 data rate table (32, 128 SPS) and its four input
+# channels. tests/test_no_hardcoded_constants.py documents each of them for ads1115.cpp and fails when one is not used.
+CHIP_FACT_COINCIDENCES: dict[str, set[str]] = {"ads1115.cpp": {"4", "32", "128"}}
+
+
 def test_the_core_does_not_repeat_a_config_or_pin_value(config: dict[str, str], pins: dict[str, str]) -> None:
     """A literal equal to a pin number or to a config value of 3+ digits in the core is a copy."""
     values = {str(int(_number(v))) for v in pins.values() if re.fullmatch(r"\d+", v)}
     values |= {str(int(_number(v))) for v in config.values() if re.fullmatch(r"\d{3,}", v)}
     for path in CORE_FILES:
-        copies = sorted(set(_decimal_literals(path.read_text(encoding="utf-8"))) & values)
+        copies = sorted(set(_decimal_literals(path.read_text(encoding="utf-8"))) & values - CHIP_FACT_COINCIDENCES.get(path.name, set()))
         assert copies == [], f"{path.name} repeats a value of config.h / pins.h: {copies}"
 
 
@@ -352,13 +357,27 @@ def _function_body(code: str, signature: str) -> str:
     return found.group(1)
 
 
-def test_stage_4b2_s3_touches_the_joint_stepper_z_limit_and_servo_pins_but_no_i2c_yet() -> None:
-    """Stage 4b-2 drives the joint STEP/DIR pins (FastAccelStepper), the L298 / LEDC, the two limit switches and the servo; no I2C."""
+def test_stage_4b3_s4_adds_the_i2c_bus_for_the_ads1115_and_nothing_else_new() -> None:
+    """Stage 4b-3 adds I2C (Wire) for the ADS1115 on top of the joint STEP/DIR pins, the L298 / LEDC, the limit switches and the servo."""
     code = _code_only(MAIN_CPP.read_text(encoding="utf-8"))
-    for name in ("kI2cSda", "kI2cScl", "kAds1115I2cAddress"):
-        assert name not in code, name
-    for call in ("Wire.", "analogWrite", "tone(", "ledcAttach("):  # ledcAttach( is the 3.x API; Arduino-ESP32 2.0.x has ledcAttachPin
-        assert call not in code, call
+    for call in ("analogWrite", "tone(", "ledcAttach(", "analogRead", "Wire.setClock", "Wire.onReceive", "Wire.onRequest"):
+        assert call not in code, call  # ledcAttach( is the 3.x API; Arduino-ESP32 2.0.x has ledcAttachPin
+    # The bus is started once, after the pin levels, with the configured pins, clock and timeout; nothing is sent at start.
+    assert code.count("Wire.begin(") == 1 and "Wire.begin(chessbot::pins::kI2cSda, chessbot::pins::kI2cScl, chessbot::config::kI2cClockHz)" in code
+    assert code.count("Wire.setTimeOut(chessbot::config::kI2cTimeoutMs)") == 1
+    connect = _function_body(code, r"void\s+connect_sensor_bus\s*\(\s*\)")
+    assert "beginTransmission" not in connect and "requestFrom" not in connect
+    setup = _function_body(code, r"void\s+setup\s*\(\s*\)")
+    assert setup.index("hold_boot_levels()") < setup.index("connect_sensor_bus()")
+    # Wire is used by the bridge class and by connect_sensor_bus() only, so every register access goes through the scanner.
+    bridge = re.search(r"class\s+WireBus\b.*?\n\};", code, re.S)
+    assert bridge, "the WireBus class is missing"
+    outside = code.replace(bridge.group(0), "").replace(connect, "")
+    assert not re.search(r"\bWire\.", outside.replace("<Wire.h>", ""))
+    # The loop polls the scanner through the processor (one register access per pass) and never waits for a conversion.
+    loop = _function_body(code, r"void\s+loop\s*\(\s*\)")
+    assert "poll_sensors" in loop
+    assert "delay(" not in code
     # The joint driver ENA pins stay under the firmware's own drive_pin(): FastAccelStepper::setEnablePin() would
     # drive them at once and bypass the ENABLE/DISABLE/ESTOP rules.
     assert "setEnablePin" not in code
@@ -480,7 +499,7 @@ def test_the_bridge_header_reaches_the_project_headers() -> None:
     bridge = CORE_DIR / "project_headers.h"
     assert bridge.is_file()
     resolved = {(bridge.parent / name).resolve() for name in QUOTED_INCLUDE.findall(bridge.read_text(encoding="utf-8"))}
-    assert resolved == {CONFIG_H.resolve(), PROTOCOL_H.resolve()}
+    assert resolved == {CONFIG_H.resolve(), CONFIG_H.with_name("pins.h").resolve(), PROTOCOL_H.resolve()}
 
 
 def test_no_core_file_includes_a_project_header_other_than_through_the_bridge() -> None:

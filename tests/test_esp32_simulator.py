@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from config.protocol_commands import COMMAND_ORDER, COMMANDS, PROTOCOL_VERSION, AlarmCode, ErrorCode
+from config.protocol_commands import COMMAND_ORDER, COMMANDS, PROTOCOL_VERSION, AlarmCode, ErrorCode, ZState
 from desktop_app.hardware.esp32_simulator import Esp32Simulator, SimConfig
 from desktop_app.hardware.serial_link import ConnectionLost
 from desktop_app.utils.settings import ConfigError, get_settings, to_seconds
@@ -733,6 +733,64 @@ def test_sensor_fault_stops_the_joints_and_forces_homing_until_reset() -> None:
     assert bench.send("RESET") == ["ok"]
     bench.home()
     assert bench.send(MOVE_10) == ["ok"]
+
+
+def test_sensor_fault_is_a_controlled_stop_the_drivers_stay_enabled_and_z_is_braked() -> None:
+    """SPEC 4.3 / 10.2: not an ESTOP. The joints decelerate, Z brakes, ENA stays on, the pending done never comes."""
+    bench = Bench()
+    bench.home()
+    assert bench.send("ZDOWN") == ["ok"]
+    bench.advance(0.4)  # Z is half way down
+    bench.send(MOVE_10, "WAIT")
+    bench.sim.inject_sensor_fault()
+    assert bench.lines() == ["!alarm:SENSOR_FAULT"]
+    assert bench.sim.drivers_enabled and not bench.sim.estop
+    assert bench.sim.z_state is ZState.MID
+    assert bench.advance(5.0) == []  # the Z move does not finish, the WAIT is cancelled: no done, no second alarm
+    assert bench.sim.z_state is ZState.MID
+    assert bench.send(MOVE_10) == ["error:4"]  # homing is mandatory, and Z is not at TOP
+    assert bench.send("ZUP") == ["ok"]  # Z needs neither homing nor a reading: it can be driven up by hand
+
+
+def test_a_second_sensor_fault_while_the_alarm_is_latched_sends_nothing() -> None:
+    bench = Bench()
+    bench.home()
+    bench.sim.inject_sensor_fault()
+    assert bench.lines() == ["!alarm:SENSOR_FAULT"]
+    bench.sim.inject_sensor_fault()
+    assert bench.lines() == []
+    bench.send("RESET")
+    bench.sim.inject_sensor_fault()
+    assert bench.lines() == ["!alarm:SENSOR_FAULT"]  # after RESET the sensors are alive again, so it can fail again
+
+
+def test_pos_reports_no_reading_in_sa_and_sb_while_the_sensors_are_faulty_or_disabled() -> None:
+    bench = Bench()
+    bench.home()
+    pos = bench.pos()
+    assert float(pos["SA"]) == pytest.approx(float(pos["A"])) and float(pos["SB"]) == pytest.approx(float(pos["B"]))
+    bench.sim.inject_sensor_fault()
+    bench.lines()
+    pos = bench.pos()
+    assert (float(pos["SA"]), float(pos["SB"])) == (0.0, 0.0) and float(pos["A"]) != 0.0
+    bench.send("RESET")
+    assert float(bench.pos()["SA"]) == pytest.approx(float(bench.pos()["A"]))
+    off = Bench(sensors_enabled=False)
+    pos = off.pos()
+    assert (float(pos["SA"]), float(pos["SB"])) == (0.0, 0.0)
+
+
+def test_with_the_sensors_disabled_nothing_can_fault_and_a_homing_of_the_joints_is_error_4() -> None:
+    """BENCH ONLY (electrical.ads1115.enabled: false): HOME needs the AS5600 angles, a Z-only HOME does not."""
+    bench = Bench(sensors_enabled=False)
+    with pytest.raises(RuntimeError, match="disabled"):
+        bench.sim.inject_sensor_fault()
+    assert bench.send("HOME") == ["error:4"]
+    assert bench.send("HOME Z") == ["ok", "done"]  # Z is at TOP already, no sensor needed
+
+
+def test_the_sensors_are_enabled_by_default_as_in_settings_yaml() -> None:
+    assert sim_config().sensors_enabled is get_settings().electrical.ads1115.enabled is True
 
 
 def test_step_loss_shows_in_the_sensor_angle_and_forces_homing() -> None:

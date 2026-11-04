@@ -16,7 +16,7 @@ namespace config {
 
 // ---- Identity --------------------------------------------------------------------------------
 // firmware.version: FW= of the INFO reply: one token, no spaces, no '='
-constexpr char kFirmwareVersion[] = "4b2-s3";
+constexpr char kFirmwareVersion[] = "4b3-s4";
 
 // ---- Serial ----------------------------------------------------------------------------------
 // serial.baud: serial baud rate (SPEC 5: suggested 115200); platformio.ini monitor_speed must equal it (a test checks)
@@ -153,6 +153,48 @@ constexpr bool kBenchMoveWithoutHoming = false;
 constexpr float kSensorRMin = 0.02f;
 // electrical.as5600.r_fault_high: r above this value raises !alarm:SENSOR_FAULT
 constexpr float kSensorRMax = 0.98f;
+// electrical.as5600.vdd_min_v: lowest Vdd (ADS1115 A2) the firmware accepts; below it r = V_OUT / V_A2 means nothing and the read is a SENSOR_FAULT
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kSensorVddMinV = 2.5f;
+
+// ---- ADS1115 and the AS5600 angles (SPEC 4.3): theta = k * r * 360 + b per sensor, averaged over kSensorAverageSamples scans ---
+// electrical.ads1115.enabled: BENCH ONLY. false = the ADS1115 is never read: no !alarm:SENSOR_FAULT, SA and SB of POS stay 0, and a HOME that moves the joints is error:4 (it needs the AS5600 angles). Use it to bring up the joints, Z and the servo before the sensors are wired. true is the SPEC behaviour.
+constexpr bool kAds1115Enabled = true;
+// electrical.ads1115.pga_full_scale_v: PGA full scale (+/- this voltage); one of 6.144, 4.096, 2.048, 1.024, 0.512, 0.256 (4.096 = PGA code 001)
+constexpr float kAds1115PgaFullScaleV = 4.096f;
+// electrical.ads1115.data_rate_sps: conversion rate of the single-shot reads; one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint16_t kAds1115DataRateSps = 128;
+// electrical.ads1115.i2c_clock_hz: I2C clock (D21 SDA, D22 SCL)
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint32_t kI2cClockHz = 100000;
+// electrical.ads1115.i2c_timeout_ms: longest a single I2C transaction may block the loop (the Wire timeout); keep it far below no_answer_fault_ms
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint16_t kI2cTimeoutMs = 5;
+// electrical.ads1115.no_answer_fault_ms: no completed conversion for this long (the chip does not answer, a wire is cut, the bus hangs) raises !alarm:SENSOR_FAULT
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint32_t kSensorNoAnswerMs = 500;
+// electrical.as5600.joint1_alpha_adc_channel: ADS1115 channel of AS5600 #1 (alpha): A1
+constexpr uint8_t kAdcChannelAlpha = 1;
+// electrical.as5600.joint2_beta_adc_channel: ADS1115 channel of AS5600 #2 (beta): A0
+constexpr uint8_t kAdcChannelBeta = 0;
+// electrical.as5600.vdd_adc_channel: ADS1115 channel of the Vdd reference: A2 (r = V_OUT / V_A2)
+constexpr uint8_t kAdcChannelVdd = 2;
+// electrical.as5600.joint1_alpha_k: AS5600 #1 (alpha): theta = k * r * 360 + b. k scales (and may flip) the direction; calibration = edit k and b here, run python -m tools.gen_all and flash again (there is no protocol command for it)
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kSensorAlphaK = 1.0f;
+// electrical.as5600.joint1_alpha_b_deg: AS5600 #1 (alpha): the offset b of theta = k * r * 360 + b
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kSensorAlphaBDeg = 0.0f;
+// electrical.as5600.joint2_beta_k: AS5600 #2 (beta): theta = k * r * 360 + b (same rule as alpha)
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kSensorBetaK = 1.0f;
+// electrical.as5600.joint2_beta_b_deg: AS5600 #2 (beta): the offset b of theta = k * r * 360 + b
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kSensorBetaBDeg = 0.0f;
+// electrical.as5600.average_samples: how many complete scans (A0, A1, A2) are averaged into one reading; a reading is published every this many scans
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint8_t kSensorAverageSamples = 8;
 
 }  // namespace config
 }  // namespace chessbot

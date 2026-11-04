@@ -33,6 +33,7 @@
 #include "command_queue.h"
 #include "device_state.h"
 #include "motion.h"
+#include "sensors.h"
 #include "servo.h"
 #include "z_axis.h"
 #include "project_headers.h"
@@ -78,6 +79,12 @@ class HardwareOps {
   // until the first call (the pin is held LOW from boot), and the first call starts the 50 Hz signal already at the
   // wanted width, so the servo never twitches at power-up. Not pure: the fakes of the earlier stages need no servo.
   virtual void set_servo_duty(uint32_t duty_ticks) { (void)duty_ticks; }
+  // Stop both joints with their deceleration ramp (a controlled stop): the pulses end when the motors are at rest. The drivers
+  // stay enabled and Z is not touched. Not pure: the default is the abrupt stop of stop_joint_pulses().
+  virtual void decelerate_joints() { stop_joint_pulses(); }
+  // The I2C bus the ADS1115 is on, or null when the board has none (the host fakes): the sensors are then not read and there is
+  // no SENSOR_FAULT. The board returns its Wire bus when electrical.ads1115.enabled is true.
+  virtual I2cBus* i2c_bus() { return nullptr; }
 };
 
 // Defined by the unit tests only, to preset the device state (stage 4a has no HOME that could set the homed
@@ -87,7 +94,9 @@ struct CommandProcessorTestPeer;
 class CommandProcessor {
  public:
   CommandProcessor(ResponseSink* sink, HardwareOps* hardware, const MotionConfig& motion = MotionConfig::from_project(),
-                   const ZConfig& z = ZConfig::from_project(), const ServoConfig& servo = ServoConfig::from_project());
+                   const ZConfig& z = ZConfig::from_project(), const ServoConfig& servo = ServoConfig::from_project(),
+                   const SensorConfig& sensors = SensorConfig::from_project(),
+                   const Ads1115Config& ads1115 = Ads1115Config::from_project());
 
   // One framed line (no terminator). ``now_ms`` is the free-running millisecond clock.
   void handle_line(const char* line, uint32_t now_ms);
@@ -106,6 +115,11 @@ class CommandProcessor {
   // The main loop calls this on every pass: it reads the limit switches, runs the Z logic and reports what happened
   // (done of a ZUP / ZDOWN, !alarm:Z_TIMEOUT, !alarm:LIMIT_Z, which is also an emergency stop of everything).
   void poll_z(uint32_t now_ms);
+
+  // The main loop calls this on every pass: one step of the sensor scanner (at most one register access). A SENSOR_FAULT (r out of
+  // range, Vdd too low, or the ADS1115 stopped answering) makes the controlled stop: both joints decelerate, Z is braked, the
+  // queue is cleared, homing becomes mandatory and !alarm:SENSOR_FAULT is sent once. It is not an ESTOP. RESET starts the scanner again.
+  void poll_sensors(uint32_t now_ms);
 
   // Put a MOVE in the motion queue together with the ACCEL that is current now. A full queue answers error:3 and
   // returns false (the command is NOT queued); on success it returns true and sends nothing (the caller sends ok).
@@ -152,12 +166,16 @@ class CommandProcessor {
   void do_ping(uint32_t now_ms);
   void do_enable(bool enable);
   void do_estop();
-  void do_reset();
+  void do_reset(uint32_t now_ms);
+  // The controlled stop of an alarm that is not an ESTOP (SENSOR_FAULT): decelerate the joints, brake Z, clear the queue, latch the
+  // alarm (homing becomes mandatory), send it. The drivers stay enabled.
+  void controlled_stop_for(protocol::AlarmCode alarm);
 
   ResponseSink* sink_;
   HardwareOps* hardware_;
   MotionConfig motion_;
   ServoConfig servo_;
+  SensorScanner sensors_;
   DeviceState state_;
   HeartbeatWatchdog watchdog_;
   CommandQueue queue_;

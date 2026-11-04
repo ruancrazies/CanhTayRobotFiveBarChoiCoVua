@@ -3,12 +3,14 @@
 Stage 4a is the serial skeleton: `INFO`, `PING`, `ENABLE`, `DISABLE`, `ESTOP`, `RESET`. Sections 1 to 7 are the stage 4a
 checks (they still hold; the `MOVE` lines in them use values inside the limits). Stage 4b-1 S1 adds joint motion
 (`MOVE`, `ACCEL`, `WAIT`, `POS`): section 8; S2 adds the Z axis (`ZUP`, `ZDOWN`, `ZSTOP`): section 9; S3 adds the gripper
-(`GRIP`): section 10. `HOME` is still a stub: it is understood, passes the gates of
-SPEC 5.2 (`error:5`, `error:6`) and answers `error:1`. The sensors do not exist yet.
+(`GRIP`): section 10; S4 adds the sensors (ADS1115, `SENSOR_FAULT`, the measured `SA` and `SB` of `POS`): section 11. `HOME` is
+still a stub: it is understood, passes the gates of SPEC 5.2 (`error:5`, `error:6`) and answers `error:1`.
 
 `INFO` prints the version of the **last** stage in the firmware (`firmware.version` in `config/settings.yaml`). Each stage
 section was written for the version it names; the rows of sections 8 and 9 that say `4b1-s2` still hold, only the version
-text in the `INFO` reply is newer.
+text in the `INFO` reply is newer. The same goes for `SA=0 SB=0` in the `POS` rows of sections 8 to 10: from S4 on they show the
+angles the AS5600 sensors measure, and stay 0 only when there is no reading (no chip wired, or `electrical.ads1115.enabled: false`
+in `config/settings.yaml`, which is how you repeat the checks of sections 8 to 10 on a bench without sensors).
 
 Read SPEC section 14 before powering the motors. For this stage: motors disconnected from the arm (or the
 arm in a safe position), TB6600 current set low, 24 V fused, your hand near the power switch.
@@ -298,3 +300,56 @@ send `GRIP` with an angle away from the stop or cut its 5 V at once.
 What to report: the lines you typed and the lines you got, the angle at which each finger touches the piece and each mechanical stop
 (so the allowed range and the grasp angles can be set), the pulse widths you measured at `S=0`, `S=90` and `S=180`, and whether the servo
 moved or buzzed at power-up.
+
+## 11. Stage 4b-3, S4: the sensors (ADS1115 and the two AS5600)
+
+New in this step: the ESP32 reads the ADS1115 on I2C (D21 SDA, D22 SCL, address 0x48 with ADDR tied to GND): A0 = AS5600 #2 (beta),
+A1 = AS5600 #1 (alpha), A2 = Vdd. `POS` now reports the measured angles in `SA` (alpha) and `SB` (beta), and a bad reading or a chip
+that stops answering is `!alarm:SENSOR_FAULT`. `INFO` says `FW=4b3-s4`. **Not in S4:** `HOME` (still `error:1`: the homed flag cannot be
+set yet) and the heartbeat. Lost steps (`STEP_LOSS`) stay with the PC: the firmware only measures.
+
+**How it works, so you know what to expect.** One scan reads A1, A0 and A2 in turn (single-shot, 128 samples per second); 8 scans are
+averaged into one reading (`electrical.as5600.average_samples`), so a new `SA`/`SB` appears about every quarter of a second. The
+reading is `theta = k * r * 360 + b` with `r = V_out / V_A2`. Nothing waits for the chip: each pass of the main loop does at most one
+register access, and a hung bus blocks for at most `i2c_timeout_ms` (5 ms). Until the first reading exists, and after a fault until
+`RESET`, `SA` and `SB` are 0.
+
+**`SENSOR_FAULT` is a controlled stop, not an ESTOP.** It is raised once when `r` is below 0.02 or above 0.98 (a magnet missing, a wire
+cut or shorted), when Vdd (A2) is below `vdd_min_v` (2.5 V), or when the chip has not finished a conversion for `no_answer_fault_ms`
+(500 ms: unplugged SDA/SCL, no power, wrong address). Both joints decelerate, Z is stopped and braked, the queue is cleared (a pending
+`WAIT` never sends its `done`), the drivers stay **enabled** (so the arm does not drop), the ESTOP flag is **not** set and homing is
+mandatory. `RESET` clears it and restarts the scan; if the cause is still there the alarm comes again.
+
+**Before you start.** Check the wiring with the power off: ADS1115 Vdd to 3V3, GND common, SDA to D21, SCL to D22, ADDR to GND, the two AS5600
+analog outputs to A0 and A1, and the AS5600 supply (also 3V3) to A2. With the AS5600 at its default (analog output, not programmed) the
+output is 0 to 100 % of Vdd over one turn. Keep the joints still for the first checks: the arm does not need to move for S4.
+If you want to bring up the rest of the machine without the sensors, set `electrical.ads1115.enabled: false`, run
+`python -m tools.gen_all` and flash again: then nothing is read, `SA`/`SB` stay 0 and no `SENSOR_FAULT` can happen. Set it back to `true`
+for any real use.
+
+| Do this | Expected | Also check |
+| --- | --- | --- |
+| reset the board with the chip connected | no output, no alarm | the board does not hang at boot (the bus starts after the pin levels) |
+| `INFO` | `INFO FW=4b3-s4 PROTO=1`, `ok` | |
+| wait one second, `POS` | `POS A=0 B=0 SA=... SB=... NA=0 NB=0 Z=...`, `ok` | `SA` and `SB` are not 0 and are steady to about 1 degree while the arm is still |
+| turn one joint by hand a little, `POS` | `SA` or `SB` changes by the angle you turned | the sign tells you if `k` is `+1` or `-1`; note the readings at two known angles (see `BENCH_CHECKLIST.md`) |
+| disconnect SDA, wait half a second | `!alarm:SENSOR_FAULT` once | no `ESTOP` flag: `POS` is still answered, the drivers are still enabled (the arm holds) |
+| `MOVE A=90 B=45 F=20` | `error:4` | homing is mandatory after the alarm |
+| `POS` | `SA=0 SB=0` | no reading while the fault is latched |
+| reconnect SDA, `RESET` | `ok` | after about a quarter of a second `POS` shows `SA`/`SB` again |
+| disconnect one AS5600 output (its pin floats low or high) | `!alarm:SENSOR_FAULT` | the reading went out of `0.02` to `0.98` of Vdd |
+| `ESTOP`, then disconnect SDA | `!alarm:ESTOP`, then `!alarm:SENSOR_FAULT` | the ESTOP flag stays set; `RESET` clears both |
+
+**How to stop safely.** The sensors cannot move anything. If something moves unexpectedly while you test, `ESTOP`, or cut the 24 V
+switch. `SENSOR_FAULT` itself stops the joints with a ramp and brakes Z; the TB6600 drivers stay enabled, so support the arm if a
+joint could fall when its drivers are later disabled. To stop the alarm repeating while you rewire, leave the line alone until you
+have fixed the cause, then `RESET`.
+
+**Calibrating k and b.** There is no protocol command for them. Put the arm at two known angles (a protractor or the mechanical stops),
+read `r` from `SA`/`SB` with `k = 1`, `b = 0` (so `SA = r * 360`), solve `k` and `b` per sensor, write them into
+`electrical.as5600.joint1_alpha_k`, `joint1_alpha_b_deg`, `joint2_beta_k`, `joint2_beta_b_deg` of `config/settings.yaml`, run
+`python -m tools.gen_all` and flash again. The values in the file are neutral placeholders (`assumed:`).
+
+What to report: the lines you typed and the lines you got, `SA` and `SB` at two known angles of each joint, how steady they are while
+the arm is still, whether turning the joint upward made the reading rise or fall, how long after unplugging SDA the alarm came, and
+whether anything moved when the alarm came.

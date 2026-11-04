@@ -172,6 +172,26 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
         (
             Constant("kSensorRMin", "float", "electrical.as5600.r_fault_low"),
             Constant("kSensorRMax", "float", "electrical.as5600.r_fault_high"),
+            Constant("kSensorVddMinV", "float", "electrical.as5600.vdd_min_v"),
+        ),
+    ),
+    (
+        "ADS1115 and the AS5600 angles (SPEC 4.3): theta = k * r * 360 + b per sensor, averaged over kSensorAverageSamples scans",
+        (
+            Constant("kAds1115Enabled", "bool", "electrical.ads1115.enabled"),
+            Constant("kAds1115PgaFullScaleV", "float", "electrical.ads1115.pga_full_scale_v"),
+            Constant("kAds1115DataRateSps", "uint16_t", "electrical.ads1115.data_rate_sps"),
+            Constant("kI2cClockHz", "uint32_t", "electrical.ads1115.i2c_clock_hz"),
+            Constant("kI2cTimeoutMs", "uint16_t", "electrical.ads1115.i2c_timeout_ms"),
+            Constant("kSensorNoAnswerMs", "uint32_t", "electrical.ads1115.no_answer_fault_ms"),
+            Constant("kAdcChannelAlpha", "uint8_t", "electrical.as5600.joint1_alpha_adc_channel"),
+            Constant("kAdcChannelBeta", "uint8_t", "electrical.as5600.joint2_beta_adc_channel"),
+            Constant("kAdcChannelVdd", "uint8_t", "electrical.as5600.vdd_adc_channel"),
+            Constant("kSensorAlphaK", "float", "electrical.as5600.joint1_alpha_k"),
+            Constant("kSensorAlphaBDeg", "float", "electrical.as5600.joint1_alpha_b_deg"),
+            Constant("kSensorBetaK", "float", "electrical.as5600.joint2_beta_k"),
+            Constant("kSensorBetaBDeg", "float", "electrical.as5600.joint2_beta_b_deg"),
+            Constant("kSensorAverageSamples", "uint8_t", "electrical.as5600.average_samples"),
         ),
     ),
 )

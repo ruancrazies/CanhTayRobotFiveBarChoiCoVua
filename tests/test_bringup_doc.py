@@ -65,3 +65,16 @@ def test_the_s3_section_says_what_to_type_what_to_see_and_how_to_stop() -> None:
 def test_grip_is_no_longer_called_a_stub_in_the_doc() -> None:
     assert "`GRIP S=90` (not in an ESTOP) | `ok`" in BRINGUP
     assert "GRIP S=90` (not in an ESTOP) | `error:1`" not in BRINGUP
+
+
+def test_the_s4_section_says_what_to_type_what_to_see_and_how_to_stop() -> None:
+    from desktop_app.utils.settings import load_settings
+
+    section = BRINGUP[BRINGUP.index("## 11. Stage 4b-3, S4: the sensors"):]
+    for needle in (
+        f"`INFO FW={load_settings(overlay=False).firmware.version} PROTO=1`", "`!alarm:SENSOR_FAULT`", "**not** set", "**enabled**", "`RESET`",
+        "**How to stop safely.**", "D21", "D22", "0x48", "`error:4`", "`SA`", "`SB`", "joint1_alpha_k", "joint2_beta_b_deg", "python -m tools.gen_all",
+        "electrical.ads1115.enabled: false", "What to report", "no_answer_fault_ms", "STEP_LOSS",
+    ):
+        assert needle in section, needle
+    assert "A=0 B=0 SA=... SB=..." in section  # the table row that shows the measured angles

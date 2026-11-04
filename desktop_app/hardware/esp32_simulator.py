@@ -93,6 +93,7 @@ class SimConfig:
     max_accel_deg_s2: Optional[float]  # ACCEL S above it is error:2; None: no ceiling is modelled (motion.max_accel_deg_s2)
     servo_angle_range_deg: tuple[float, float]  # GRIP S outside it is error:2 (electrical.servo.angle_min_deg / angle_max_deg)
     bench_move_without_homing: bool  # BENCH ONLY: a MOVE needs no homed flag (motion.bench_move_without_homing)
+    sensors_enabled: bool  # false = BENCH ONLY, the ADS1115 is never read: no SENSOR_FAULT, SA and SB are 0 (electrical.ads1115.enabled)
     initial_z: ZState  # simulator.initial_z
     firmware_version: str  # simulator.firmware_version
     poll_s: float  # how often the serving thread wakes to run its timers (simulator.poll_ms)
@@ -173,6 +174,7 @@ class SimConfig:
             max_accel_deg_s2=cfg.motion.max_accel_deg_s2,
             servo_angle_range_deg=(cfg.electrical.servo.angle_min_deg, cfg.electrical.servo.angle_max_deg),
             bench_move_without_homing=cfg.motion.bench_move_without_homing,
+            sensors_enabled=cfg.electrical.ads1115.enabled,
             initial_z=ZState(sim.initial_z),
             firmware_version=sim.firmware_version,
             poll_s=to_seconds(sim.poll_ms),
@@ -560,7 +562,7 @@ class Esp32Simulator:
             want_z, want_joints = self._wants(command)
             if want_joints and not want_z and self._z_state(now) is not ZState.TOP:
                 return True  # the joints may only be homed with Z at TOP
-            return want_joints and self._sensor_fault
+            return want_joints and (self._sensor_fault or not self.config.sensors_enabled)  # HOME reads the AS5600 angles
         return False
 
     def _gate_queue_full(self, command: Command, _now: float) -> bool:
@@ -581,13 +583,14 @@ class Esp32Simulator:
     def _cmd_pos(self, _command: Command, now: float) -> None:
         a, b = self._joint_now(now)
         off_a, off_b = self._sensor_offset
+        measured = self.config.sensors_enabled and not self._sensor_fault  # no reading while disabled or faulty: SA = SB = 0
         self._send(
             encode_data_line(
                 CommandName.POS.value,
                 A=a,
                 B=b,
-                SA=a + off_a,
-                SB=b + off_b,
+                SA=a + off_a if measured else 0.0,
+                SB=b + off_b if measured else 0.0,
                 NA=self._steps(a, self._joint_home[0]),
                 NB=self._steps(b, self._joint_home[1]),
                 Z=self._z_state(now),
@@ -822,11 +825,24 @@ class Esp32Simulator:
             self._z_stall = True
 
     def inject_sensor_fault(self) -> None:
-        """An AS5600 reading is out of range: stop the joints, homing is mandatory."""
+        """An AS5600 reading is out of range, or the ADS1115 stops answering (SPEC 4.3).
+
+        A controlled stop, not an ESTOP: the joints decelerate and the queue is dropped, Z is braked, the drivers stay
+        enabled, homing is mandatory, and ``!alarm:SENSOR_FAULT`` is sent once. A second injection while the alarm is
+        latched does nothing, as in the firmware. RESET clears it.
+
+        Raises:
+            RuntimeError: the sensors are disabled (electrical.ads1115.enabled is false), so they cannot fail.
+        """
+        if not self.config.sensors_enabled:
+            raise RuntimeError("the sensors are disabled (electrical.ads1115.enabled is false): they cannot fail")
         with self._lock:
+            if self._sensor_fault:
+                return
             now = self._clock()
             self._clear_motion(now)
-            self._homed_joints = False
+            self._freeze_z(now)
+            self._homed_z = self._homed_joints = False
             self._sensor_fault = True
             self._latch(AlarmCode.SENSOR_FAULT)
             self._send(encode_alarm(AlarmCode.SENSOR_FAULT))

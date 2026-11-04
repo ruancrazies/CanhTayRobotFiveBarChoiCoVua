@@ -10,11 +10,12 @@ using protocol::Cmd;
 using protocol::ErrorCode;
 
 CommandProcessor::CommandProcessor(ResponseSink* sink, HardwareOps* hardware, const MotionConfig& motion, const ZConfig& z,
-                                   const ServoConfig& servo)
+                                   const ServoConfig& servo, const SensorConfig& sensors, const Ads1115Config& ads1115)
     : sink_(sink),
       hardware_(hardware),
       motion_(motion),
       servo_(servo),
+      sensors_(hardware->i2c_bus(), sensors, ads1115),
       z_axis_(z),
       z_applied_drive_(ZDrive::kCoast),  // the boot state of the pins: every L298 pin LOW (SPEC 10.2)
       z_applied_duty_(0),
@@ -95,7 +96,7 @@ void CommandProcessor::handle_line(const char* line, uint32_t now_ms) {
       do_estop();
       return;
     case Cmd::kRESET:
-      do_reset();
+      do_reset(now_ms);
       return;
     case Cmd::kMOVE:
       do_move(command);
@@ -207,7 +208,9 @@ void CommandProcessor::do_wait() {
 }
 
 // The angles are where the pulses issued so far have taken each joint; once a joint has arrived they are exactly the
-// angles that were asked for (not rounded to a whole step). The sensor angles do not exist yet (stage 4b-4): 0.
+// angles that were asked for (not rounded to a whole step). SA and SB are the averaged AS5600 angles (SPEC 4.3); they are 0 while
+// there is no reading: before the first block of scans is complete, after a SENSOR_FAULT until RESET and a new block, and
+// always when the sensors are disabled (electrical.ads1115.enabled false, BENCH ONLY).
 void CommandProcessor::do_pos() {
   int32_t steps[kJointCount];
   for (uint8_t joint = 0; joint < kJointCount; ++joint) {
@@ -216,8 +219,8 @@ void CommandProcessor::do_pos() {
   PosReport report;
   report.a_deg = joint_angle_deg(kJointAlpha, steps[kJointAlpha]);
   report.b_deg = joint_angle_deg(kJointBeta, steps[kJointBeta]);
-  report.sensor_a_deg = 0;
-  report.sensor_b_deg = 0;
+  report.sensor_a_deg = sensors_.angle_deg(kJointAlpha);
+  report.sensor_b_deg = sensors_.angle_deg(kJointBeta);
   report.steps_a = steps[kJointAlpha];
   report.steps_b = steps[kJointBeta];
   report.z_state = protocol::name_of(z_axis_.state());
@@ -313,12 +316,13 @@ void CommandProcessor::do_estop() {
   send_alarm(AlarmCode::kESTOP);
 }
 
-void CommandProcessor::do_reset() {
+void CommandProcessor::do_reset(uint32_t now_ms) {
   hardware_->stop_joint_pulses();  // a running MOVE does not survive a RESET (SPEC 5.1, "Cancelled done")
   z_axis_.reset();                 // Z is braked too, and a latched LIMIT_Z is acknowledged
   apply_z_drive();
   clear_motion_queue();
   state_.reset();
+  sensors_.restart(now_ms);  // a latched SENSOR_FAULT is acknowledged too; a fault that is still there comes back by itself
   send_ok();
 }
 
@@ -383,6 +387,22 @@ void CommandProcessor::emergency_stop_for(AlarmCode alarm) {
   clear_motion_queue();
   state_.trip(alarm);
   send_alarm(alarm);
+}
+
+void CommandProcessor::controlled_stop_for(AlarmCode alarm) {
+  hardware_->decelerate_joints();  // a ramp, not a hard stop; the drivers stay enabled
+  z_axis_.stop();
+  apply_z_drive();
+  clear_motion_queue();
+  state_.raise_alarm(alarm);
+  send_alarm(alarm);
+}
+
+void CommandProcessor::poll_sensors(uint32_t now_ms) {
+  sensors_.step(now_ms);
+  if (sensors_.fault() != SensorFault::kNone && !state_.alarm_latched(AlarmCode::kSENSOR_FAULT)) {
+    controlled_stop_for(AlarmCode::kSENSOR_FAULT);
+  }
 }
 
 void CommandProcessor::poll_z(uint32_t now_ms) {

@@ -28,8 +28,14 @@ The model's order is typed out here (OWNER_CHECK_ORDER) and compared with the de
   on, so a MOVE is accepted without HOME. They cover MOVE / WAIT / POS, the queue-full answer, the done of a WAIT and
   its cancellation by DISABLE and ESTOP, and the order of checks 2, 5, 6, 3. The motion is faked: the firmware side
   finishes the joints on the pseudo-line ``@finish``, the simulator side advances its clock by that line. Each
-  script has a typed-out expected transcript (the third witness for these scripts); the SA, SB and Z fields of POS
-  are not compared (no AS5600 and no limit switch exists in the firmware before stages 4b-4 and 4b-2).
+  script has a typed-out expected transcript (the third witness for these scripts). Stage 4b-3 (S4) adds the sensor
+  scripts: a fake ADS1115 sits behind the firmware core, and the pseudo-lines ``@sensors`` (a first reading is
+  published), ``@sensorsilent`` (the chip stops answering), ``@sensorrange`` (an output reads 1 % of Vdd), ``@sensorfix``
+  and ``@moment`` drive both sides. The simulator side injects SENSOR_FAULT for the first two. They check that a
+  fault is one ``!alarm:SENSOR_FAULT``, a controlled stop (no ESTOP, the drivers as they were, homing mandatory, Z
+  braked, a pending ``done`` cancelled), that RESET clears it, and that POS has SA and SB of a reading or 0. The
+  firmware measures an angle and the simulator echoes the commanded one, so SA and SB are compared as "reading" or
+  "0" (see normalise_reply), and dropped from a POS whose expected line does not have them.
 
 Known differences, asserted explicitly instead of ignored:
 * A HOME that passes every gate: the firmware answers error:1 (the stub, nothing queued; HOME is stage 4b-3), the
@@ -262,6 +268,12 @@ FINISH = "@finish"  # pseudo-line of the bench scripts: the joints and Z have ar
 Z_STALL = "@zstall"  # the Z carriage will not reach a switch: the next Z move times out
 BOTH_SWITCHES = "@both"  # both Z limit switches read actuated (LIMIT_Z)
 CLEAR_SWITCHES = "@clear"  # the carriage is back on the top switch alone
+MOMENT = "@moment"  # 100 ms pass (a Z carriage that left its switch is MID; no move of the scripts is that short)
+SENSORS_RUN = "@sensors"  # one second passes with the sensors running: a first reading is published
+SENSOR_SILENT = "@sensorsilent"  # the ADS1115 stops answering (SENSOR_FAULT after the no-answer time)
+SENSOR_RANGE = "@sensorrange"  # an AS5600 output reads 1 % of Vdd (r below the fault threshold: SENSOR_FAULT)
+SENSOR_FIXED = "@sensorfix"  # the chip is healthy again (the fault stays latched until RESET)
+MOMENT_S = 0.1
 FINISH_ADVANCE_S = 1000.0  # how far the simulator clock jumps for it; far beyond any MOVE of the scripts
 
 
@@ -290,6 +302,12 @@ def run_simulator(scripts: Sequence[Sequence[str]], firmware_version: str, *, be
                 sim.inject_limit_z()
             elif line == CLEAR_SWITCHES:
                 pass  # the simulator has no switches: the fault was an event, not a level
+            elif line == MOMENT:
+                now[0] += MOMENT_S
+            elif line in (SENSOR_SILENT, SENSOR_RANGE):
+                sim.inject_sensor_fault()  # both ways of failing are the same alarm and the same stop
+            elif line in (SENSORS_RUN, SENSOR_FIXED):
+                pass  # the simulated sensors always read and never fail by themselves
             else:
                 pair.pc.write((line + "\n").encode("ascii"))
             sim.pump()
@@ -406,6 +424,10 @@ BenchScript = tuple[str, tuple[str, ...], tuple[tuple[str, ...], ...]]  # name, 
 
 POS_AT_ZERO = ("POS A=0 B=0 NA=0 NB=0 Z=TOP", "ok")
 POS_AT_MOVE_LINE = ("POS A=90 B=45 NA=800 NB=400 Z=TOP", "ok")  # 90 and 45 degrees at 3200 / 360 steps per degree
+POS_WITH_READING = ("POS A=90 B=45 SA=reading SB=reading NA=800 NB=400 Z=TOP", "ok")
+POS_WITHOUT_READING = ("POS A=0 B=0 SA=0 SB=0 NA=0 NB=0 Z=TOP", "ok")
+POS_WITHOUT_READING_AT_MOVE_LINE = ("POS A=90 B=45 SA=0 SB=0 NA=800 NB=400 Z=TOP", "ok")
+POS_WITHOUT_READING_AT_ZERO = POS_WITHOUT_READING
 BENCH_OK = ("ok",)
 BENCH_OK_DONE = ("ok", "done")
 BENCH_NOTHING: tuple[str, ...] = ()
@@ -457,17 +479,54 @@ def bench_scripts(queue_depth: int) -> list[BenchScript]:
         ("both switches actuated is !alarm:LIMIT_Z and an emergency stop; RESET clears it",
          (BOTH_SWITCHES, MOVE_LINE, CLEAR_SWITCHES, "RESET", MOVE_LINE),
          (("!alarm:LIMIT_Z",), ("error:5",), BENCH_NOTHING, BENCH_OK, BENCH_OK)),
+        # ---- S4: the sensors (SPEC 4.3). POS shows "SA=reading" when the field is a measured angle, "SA=0" when there is none.
+        ("sensors: POS reports a reading in SA and SB once the scanner has published one",
+         (SENSORS_RUN, MOVE_LINE, FINISH, "POS"), (BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, POS_WITH_READING)),
+        ("sensors: a chip that stops answering is !alarm:SENSOR_FAULT, a controlled stop (drivers stay on, no ESTOP), the done is cancelled",
+         (SENSORS_RUN, MOVE_LINE, "WAIT", SENSOR_SILENT, FINISH, "WAIT", "POS"),
+         (BENCH_NOTHING, BENCH_OK, BENCH_OK, ("!alarm:SENSOR_FAULT",), BENCH_NOTHING, BENCH_OK_DONE, POS_WITHOUT_READING)),
+        ("sensors: a reading out of range (r below 0.02) is the same alarm; POS has no reading until RESET",
+         (SENSORS_RUN, SENSOR_RANGE, MOVE_LINE, FINISH, "POS"),
+         (BENCH_NOTHING, ("!alarm:SENSOR_FAULT",), BENCH_OK, BENCH_NOTHING, POS_WITHOUT_READING_AT_MOVE_LINE)),
+        ("sensors: the fault brakes Z where it is, and its done never comes",
+         (SENSORS_RUN, "ZDOWN", MOMENT, SENSOR_SILENT, FINISH, "POS"),
+         (BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("!alarm:SENSOR_FAULT",), BENCH_NOTHING, ("POS A=0 B=0 SA=0 SB=0 NA=0 NB=0 Z=MID", "ok"))),
+        ("sensors: the alarm is sent once, not once per scan", (SENSORS_RUN, SENSOR_SILENT, SENSOR_SILENT, FINISH),
+         (BENCH_NOTHING, ("!alarm:SENSOR_FAULT",), BENCH_NOTHING, BENCH_NOTHING)),
+        ("sensors: RESET clears the fault and the scanner reads again",
+         (SENSORS_RUN, SENSOR_SILENT, SENSOR_FIXED, "RESET", MOVE_LINE, FINISH, "POS"),
+         (BENCH_NOTHING, ("!alarm:SENSOR_FAULT",), BENCH_NOTHING, BENCH_OK, BENCH_OK, BENCH_NOTHING, POS_WITH_READING)),
+        ("sensors: a fault in an ESTOP is reported and keeps the ESTOP",
+         ("ESTOP", SENSOR_SILENT, MOVE_LINE, "POS"),
+         (("!alarm:ESTOP",), ("!alarm:SENSOR_FAULT",), ("error:5",), POS_WITHOUT_READING_AT_ZERO)),
         ("a second MOVE starts from where the first arrived",
          (MOVE_LINE, FINISH, "MOVE A=60 B=-20 F=20", FINISH, "POS"),
          (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=60 B=-20 NA=533 NB=-178 Z=TOP", "ok"))),
     ]
 
 
-def normalise_reply(reply: str) -> str:
-    """POS without the fields the firmware cannot fill yet: SA and SB (the AS5600, stage 4b-4)."""
+def normalise_reply(reply: str, expected: Optional[str] = None) -> str:
+    """POS as the typed-out expectation can compare it.
+
+    The firmware reports the angle its sensors measure in SA and SB (k * r * 360 + b of a fake chip) and the simulator the
+    commanded angle, so the two numbers are never equal. When the expected line has the fields, each is classified:
+    "SA=0" (no reading) or "SA=reading" (some measured angle). When it has none, they are dropped.
+    """
     if not reply.startswith("POS "):
         return reply
-    return " ".join(token for token in reply.split() if not token.startswith(("SA=", "SB=")))
+    keep = expected is not None and "SA=" in expected
+    tokens: list[str] = []
+    for token in reply.split():
+        if token.startswith(("SA=", "SB=")):
+            if keep:
+                name, value = token.split("=")
+                tokens.append(f"{name}=0" if float(value) == 0.0 else f"{name}=reading")
+        else:
+            tokens.append(token)
+    return " ".join(tokens)
+
+
+SENSOR_FAULT_ALARM = "!alarm:SENSOR_FAULT"
 
 
 def check_bench(script: BenchScript, firmware: Transcript, simulator: Transcript) -> list[str]:
@@ -476,9 +535,18 @@ def check_bench(script: BenchScript, firmware: Transcript, simulator: Transcript
     problems: list[str] = []
     for side, steps in (("firmware core", firmware), ("simulator", simulator)):
         for index, (line, want) in enumerate(zip(lines, expected)):
-            got = tuple(normalise_reply(reply) for reply in steps[index].replies)
+            replies = steps[index].replies
+            got = tuple(normalise_reply(reply, want[position] if position < len(want) else None) for position, reply in enumerate(replies))
             if got != want:
                 problems.append(f"bench '{name}', line {index + 1} {line!r} on the {side}: answered {list(got)}, expected {list(want)}")
+        # A SENSOR_FAULT is a controlled stop (SPEC 5.3, 10.2): no ESTOP, the drivers are as they were, homing is mandatory.
+        for index, step in enumerate(steps):
+            if SENSOR_FAULT_ALARM in step.replies:
+                before = steps[index - 1] if index > 0 else None
+                if step.homed or (before is not None and step.drivers != before.drivers) or (not step.estop and before is not None and before.estop):
+                    problems.append(f"bench '{name}', line {index + 1} {step.line!r} on the {side}: a SENSOR_FAULT must keep the drivers, not clear an ESTOP and clear homed (drivers/estop/homed {(step.drivers, step.estop, step.homed)})")
+                if before is not None and step.estop != before.estop:
+                    problems.append(f"bench '{name}', line {index + 1} {step.line!r} on the {side}: a SENSOR_FAULT must not change the ESTOP flag")
     for index, (fw, sim) in enumerate(zip(firmware, simulator)):
         if (fw.drivers, fw.estop, fw.homed) != (sim.drivers, sim.estop, sim.homed):
             problems.append(f"bench '{name}', line {index + 1} {fw.line!r}: state firmware drivers/estop/homed {(fw.drivers, fw.estop, fw.homed)} != simulator {(sim.drivers, sim.estop, sim.homed)}")

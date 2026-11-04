@@ -1,4 +1,4 @@
-// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2, 4b-2 S3) against a recording Arduino stub and a recording model of
+// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2, 4b-2 S3, S4) against a recording Arduino stub and a recording model of
 // FastAccelStepper (tools/host_main/FastAccelStepper.h):
 //  * SPEC 10.2 boot: the first thing setup() does is drive the two TB6600 ENA pins HIGH and the three Z
 //    motor pins LOW, before anything else; nothing is sent at boot; the joint steppers are connected right after,
@@ -10,7 +10,11 @@
 //  * the Z axis (S2): one LEDC channel for ENA, the two limit pins as inputs with an interrupt on every edge, the L298
 //    levels of raise / lower / brake / coast, and the interrupt's stop (IN1 equal IN2) when the limit it drives to is hit;
 //  * the gripper (S3): the servo pin is LOW at boot and gets no LEDC signal until the first GRIP, which sets the channel up,
-//    loads the first pulse width and only then attaches the pin.
+//    loads the first pulse width and only then attaches the pin;
+//  * the sensors (S4): Wire starts at the configured pins, clock and timeout after the pin levels and sends nothing at boot; the
+//    scanner reads a fake ADS1115 behind the Wire stub (tools/host_main/Wire.h) one transaction per loop pass, POS reports the
+//    averaged angles, and a chip that stops answering (or a reading out of range) ends in one !alarm:SENSOR_FAULT with the joints
+//    decelerated (stopMove, never forceStop) and the ENA pins untouched.
 // Built by tools/run_host_tests.sh together with the real src/main.cpp and lib/chessbot_core.
 #include <unity.h>
 
@@ -18,6 +22,7 @@
 #include <vector>
 
 #include "Arduino.h"
+#include "Wire.h"
 #include "../../src/main.cpp"
 
 void setUp(void) {}
@@ -54,10 +59,35 @@ void set_switches(bool top_actuated, bool bottom_actuated) {
   host_arduino::pin_levels()[kLimitBottom] = level_of(bottom_actuated);
 }
 
+// A healthy sensor system behind the Wire stub: Vdd 3.3 V, AS5600 #1 (alpha, A1) at r = 0.5 and AS5600 #2 (beta, A0) at r = 0.25,
+// so the averaged angles are 180 and 90 degrees with k = 1 and b = 0.
+void healthy_chip() {
+  host_wire::Chip& chip = host_wire::chip();
+  chip = host_wire::Chip();
+  chip.volts[chessbot::config::kAdcChannelVdd] = 3.3;
+  chip.volts[chessbot::config::kAdcChannelAlpha] = 1.65;
+  chip.volts[chessbot::config::kAdcChannelBeta] = 0.825;
+}
+
+// Let time pass the way loop() would: in steps of 10 ms, with the sensor scanner stepped a few times per step (a conversion takes
+// several steps). The other polls are left to the caller's loop().
+void advance(uint32_t total_ms) {
+  while (total_ms > 0) {
+    const uint32_t step = total_ms < 10 ? total_ms : 10;
+    host_arduino::clock_ms() += step;
+    total_ms -= step;
+    for (int i = 0; i < 4; ++i) g_processor.poll_sensors(millis());
+  }
+}
+
+uint32_t g_transactions_at_boot = 0;
+
 void boot_once() {
   if (!g_booted) {
     set_switches(false, false);  // before setup(): the carriage is somewhere in the middle
+    healthy_chip();
     setup();
+    g_transactions_at_boot = host_wire::transactions();
     g_booted = true;
     g_boot_log = host_arduino::log();
     // The arm rests at the top: the switch is pressed, and the loop has seen it for longer than the debounce window.
@@ -154,7 +184,10 @@ void test_nothing_is_sent_at_boot_and_only_the_known_pins_and_peripherals_are_to
   boot_once();
   TEST_ASSERT_TRUE(Serial.tx.empty());
   for (const std::string& event : g_boot_log) {
-    if (event.rfind("serial", 0) == 0 || event.rfind("fas", 0) == 0 || event.rfind("ledc", 0) == 0 || event.rfind("isr", 0) == 0) continue;
+    if (event.rfind("serial", 0) == 0 || event.rfind("fas", 0) == 0 || event.rfind("ledc", 0) == 0 || event.rfind("isr", 0) == 0 ||
+        event.rfind("wire", 0) == 0) {
+      continue;
+    }
     bool known = event == "mode " + std::to_string(kLimitTop) + " input" || event == "mode " + std::to_string(kLimitBottom) + " input";
     for (uint8_t pin : {kTb6600Ena1, kTb6600Ena2, kL298Ena, kL298In1, kL298In2, kServoPwm}) {
       known = known || event.find(" " + std::to_string(pin) + " ") != std::string::npos || event == m(pin);
@@ -321,7 +354,7 @@ void test_no_heartbeat_alarm_is_sent_yet() {
   Serial.type("PING\n");
   loop();
   Serial.tx.clear();
-  host_arduino::clock_ms() += 100u * chessbot::config::kHeartbeatTimeoutMs;
+  advance(100u * chessbot::config::kHeartbeatTimeoutMs);
   loop();
   TEST_ASSERT_TRUE(Serial.tx.empty());
 }
@@ -619,10 +652,10 @@ void test_the_loop_polls_z_and_sends_done_and_the_alarms() {
   Serial.type("ZDOWN\n");
   loop();
   set_switches(false, false);
-  host_arduino::clock_ms() += chessbot::config::kZFullTravelMs;
+  advance(chessbot::config::kZFullTravelMs);
   loop();
   Serial.tx.clear();
-  host_arduino::clock_ms() += static_cast<uint32_t>(chessbot::config::kZFullTravelMs * chessbot::config::kZTimeoutFactor);
+  advance(static_cast<uint32_t>(chessbot::config::kZFullTravelMs * chessbot::config::kZTimeoutFactor));
   loop();
   TEST_ASSERT_EQUAL_STRING("!alarm:Z_TIMEOUT\n", Serial.tx.c_str());
   Serial.type("RESET\n");
@@ -721,6 +754,132 @@ void test_grip_needs_neither_drivers_nor_homing_and_is_refused_in_an_estop() {
   loop();
 }
 
+// ---- the sensors (S4) ---------------------------------------------------------------------------------------------
+
+namespace {
+// Run the main loop for ``ms`` milliseconds, one pass per millisecond (the scanner does one step per pass).
+void run_loop_for(uint32_t ms) {
+  for (uint32_t i = 0; i < ms; ++i) {
+    host_arduino::clock_ms() += 1;
+    loop();
+  }
+}
+}  // namespace
+
+void test_the_i2c_bus_starts_after_the_pin_levels_with_the_configured_pins_clock_and_timeout_and_boot_sends_nothing_to_the_chip() {
+  boot_once();
+  const std::string begin = "wire.begin " + std::to_string(chessbot::pins::kI2cSda) + " " + std::to_string(chessbot::pins::kI2cScl) + " " +
+                            std::to_string(chessbot::config::kI2cClockHz);
+  const std::string timeout = "wire.timeout " + std::to_string(chessbot::config::kI2cTimeoutMs);
+  TEST_ASSERT_TRUE(index_of(g_boot_log, begin) < g_boot_log.size());
+  TEST_ASSERT_TRUE(index_of(g_boot_log, begin) > index_of(g_boot_log, "fas.init"));  // after the 12 pin events and the steppers
+  TEST_ASSERT_EQUAL_INT(index_of(g_boot_log, begin) + 1, index_of(g_boot_log, timeout));
+  TEST_ASSERT_TRUE(index_of(g_boot_log, begin) < index_of(g_boot_log, "serial.begin " + std::to_string(chessbot::config::kBaudRate)));
+  TEST_ASSERT_EQUAL_UINT32(0, g_transactions_at_boot);  // setup() talks to no chip: the scanner does it, from loop()
+}
+
+void test_the_scanner_does_at_most_one_register_access_per_loop_pass_and_pos_reports_the_averaged_angles() {
+  boot_once();
+  healthy_chip();
+  Serial.type("RESET\nENABLE\n");
+  loop();
+  for (uint32_t i = 0; i < 700; ++i) {
+    host_arduino::clock_ms() += 1;
+    const uint32_t before = host_wire::register_accesses();
+    loop();
+    TEST_ASSERT_TRUE(host_wire::register_accesses() - before <= 1);  // one register write or one register read per pass
+  }
+  Serial.tx.clear();
+  Serial.type("POS\n");
+  loop();
+  const std::string reply = Serial.tx;
+  TEST_ASSERT_TRUE(reply.find("SA=180 SB=90 ") != std::string::npos);  // alpha r = 0.5, beta r = 0.25, k = 1, b = 0
+  TEST_ASSERT_TRUE(reply.find("!alarm") == std::string::npos);
+}
+
+void test_a_chip_that_stops_answering_is_one_sensor_fault_and_reset_brings_the_sensors_back() {
+  boot_once();
+  healthy_chip();
+  Serial.type("RESET\n");
+  loop();
+  run_loop_for(700);  // a reading exists
+  Serial.tx.clear();
+  host_wire::chip().present = false;  // the ADS1115 is unplugged
+  run_loop_for(chessbot::config::kSensorNoAnswerMs - 100);
+  TEST_ASSERT_TRUE(Serial.tx.empty());  // not yet: the chip may be slow
+  run_loop_for(300);
+  TEST_ASSERT_EQUAL_STRING("!alarm:SENSOR_FAULT\n", Serial.tx.c_str());
+  Serial.tx.clear();
+  run_loop_for(2000);
+  TEST_ASSERT_TRUE(Serial.tx.empty());  // reported once, not repeated
+  Serial.type("POS\n");
+  loop();
+  TEST_ASSERT_TRUE(Serial.tx.find("SA=0 SB=0 ") != std::string::npos);  // no reading while faulty
+  Serial.tx.clear();
+  healthy_chip();
+  Serial.type("RESET\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\n", Serial.tx.c_str());
+  Serial.tx.clear();
+  run_loop_for(700);
+  TEST_ASSERT_TRUE(Serial.tx.empty());
+  Serial.type("POS\n");
+  loop();
+  TEST_ASSERT_TRUE(Serial.tx.find("SA=180 SB=90 ") != std::string::npos);
+}
+
+void test_a_reading_out_of_range_or_a_low_vdd_is_a_sensor_fault() {
+  boot_once();
+  healthy_chip();
+  Serial.type("RESET\n");
+  loop();
+  run_loop_for(100);
+  Serial.tx.clear();
+  host_wire::chip().volts[chessbot::config::kAdcChannelAlpha] = 0.0;  // r = 0: a cut wire or a missing magnet
+  run_loop_for(200);
+  TEST_ASSERT_EQUAL_STRING("!alarm:SENSOR_FAULT\n", Serial.tx.c_str());
+  healthy_chip();
+  Serial.type("RESET\n");
+  loop();
+  Serial.tx.clear();
+  run_loop_for(100);
+  host_wire::chip().volts[chessbot::config::kAdcChannelVdd] = 1.0;  // the supply collapsed: r means nothing
+  run_loop_for(200);
+  TEST_ASSERT_EQUAL_STRING("!alarm:SENSOR_FAULT\n", Serial.tx.c_str());
+  healthy_chip();
+  Serial.type("RESET\nENABLE\n");
+  loop();
+  Serial.tx.clear();
+}
+
+void test_a_sensor_fault_decelerates_the_joints_never_forces_them_and_leaves_the_ena_pins_alone() {
+  boot_once();
+  healthy_chip();
+  GlueBench bench;
+  uint32_t now = 2000;
+  for (int i = 0; i < 50; ++i) bench.processor.poll_sensors(now += 10);  // the scanner is running
+  TEST_ASSERT_EQUAL_STRING("ok\n", bench.send("MOVE A=90 B=45 F=20").c_str());
+  bench.processor.poll_motion();
+  TEST_ASSERT_TRUE(g_hardware.joints_running());
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  host_wire::chip().present = false;
+  for (int i = 0; i < 200; ++i) bench.processor.poll_sensors(now += 10);  // 2 s: far beyond no_answer_fault_ms
+  TEST_ASSERT_EQUAL_STRING("!alarm:SENSOR_FAULT\n", Serial.tx.c_str());
+  TEST_ASSERT_TRUE(logged("fas0.stopmove") && logged("fas1.stopmove"));
+  TEST_ASSERT_TRUE(!logged("fas0.forcestop") && !logged("fas1.forcestop"));
+  for (const std::string& event : host_arduino::log()) {
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena1) + " ", 0) != 0);  // the drivers stay enabled
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena2) + " ", 0) != 0);
+  }
+  TEST_ASSERT_TRUE(bench.processor.queue().empty());
+  TEST_ASSERT_TRUE(!bench.processor.state().homed());
+  TEST_ASSERT_TRUE(!bench.processor.state().estop());  // a SENSOR_FAULT is not an ESTOP
+  TEST_ASSERT_TRUE(bench.processor.state().drivers_enabled());
+  host_fas::state() = host_fas::State();
+  healthy_chip();
+}
+
 void test_the_project_default_is_the_spec_behaviour_a_move_needs_homing() {
   TEST_ASSERT_TRUE(!chessbot::config::kBenchMoveWithoutHoming);
 }
@@ -755,6 +914,11 @@ int main(int, char**) {
   RUN_TEST(test_the_first_grip_sets_the_channel_up_loads_the_pulse_and_only_then_attaches_the_pin);
   RUN_TEST(test_a_later_grip_only_changes_the_duty_and_an_out_of_range_grip_touches_nothing);
   RUN_TEST(test_grip_needs_neither_drivers_nor_homing_and_is_refused_in_an_estop);
+  RUN_TEST(test_the_i2c_bus_starts_after_the_pin_levels_with_the_configured_pins_clock_and_timeout_and_boot_sends_nothing_to_the_chip);
+  RUN_TEST(test_the_scanner_does_at_most_one_register_access_per_loop_pass_and_pos_reports_the_averaged_angles);
+  RUN_TEST(test_a_chip_that_stops_answering_is_one_sensor_fault_and_reset_brings_the_sensors_back);
+  RUN_TEST(test_a_reading_out_of_range_or_a_low_vdd_is_a_sensor_fault);
+  RUN_TEST(test_a_sensor_fault_decelerates_the_joints_never_forces_them_and_leaves_the_ena_pins_alone);
   RUN_TEST(test_the_project_default_is_the_spec_behaviour_a_move_needs_homing);
   return UNITY_END();
 }

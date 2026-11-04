@@ -164,7 +164,12 @@ def test_ads1115_and_as5600_conventions(cfg: Settings) -> None:
     assert enc.vdd_adc_channel == 2  # A2 = Vdd
     assert (enc.r_fault_low, enc.r_fault_high) == (0.02, 0.98)
     assert enc.system_error_deg == 1.0
-    assert enc.calibration_file == "data/calibration/encoder_calibration.json"
+    assert enc.vdd_min_v == 2.5
+    # k and b per sensor, uncalibrated defaults (theta = k * r * 360 + b); they are bench values, see BENCH_CHECKLIST.md
+    assert (enc.joint1_alpha_k, enc.joint1_alpha_b_deg, enc.joint2_beta_k, enc.joint2_beta_b_deg) == (1.0, 0.0, 1.0, 0.0)
+    assert enc.average_samples == 8
+    assert (adc.enabled, adc.data_rate_sps, adc.i2c_clock_hz, adc.i2c_timeout_ms, adc.no_answer_fault_ms) == (True, 128, 100_000, 5, 500)
+    assert "electrical.as5600.joint1_alpha_k" in cfg.assumed and "electrical.as5600.joint2_beta_b_deg" in cfg.assumed
 
 
 def test_z_axis_and_servo_conventions(cfg: Settings) -> None:
@@ -364,6 +369,12 @@ BAD_CONFIGS: list[tuple[str, Mutation, str]] = [
     ("servo angle range empty", lambda d: _set(d, "electrical.servo.angle_min_deg", 180.0), "angle_min_deg < angle_max_deg"),
     ("servo angle range above 180", lambda d: _set(d, "electrical.servo.angle_max_deg", 181.0), "angle_max_deg <= 180"),
     ("servo angle range below 0", lambda d: _set(d, "electrical.servo.angle_min_deg", -1.0), "0 <= angle_min_deg"),
+    ("ADS1115 data rate not on the chip", lambda d: _set(d, "electrical.ads1115.data_rate_sps", 100), "data_rate_sps must be one of"),
+    ("ADS1115 PGA not on the chip", lambda d: _set(d, "electrical.ads1115.pga_full_scale_v", 3.3), "pga_full_scale_v must be one of"),
+    ("I2C timeout not shorter than the no-answer fault", lambda d: _set(d, "electrical.ads1115.i2c_timeout_ms", 500), "i2c_timeout_ms must be shorter"),
+    ("zero k", lambda d: _set(d, "electrical.as5600.joint1_alpha_k", 0.0), "joint1_alpha_k must not be 0"),
+    ("infinite b", lambda d: _set(d, "electrical.as5600.joint2_beta_b_deg", float("inf")), "joint2_beta_b_deg: must be a finite number"),
+    ("no averaging", lambda d: _set(d, "electrical.as5600.average_samples", 0), "average_samples"),
     ("servo pulse longer than the PWM period", lambda d: _set(d, "electrical.servo.pwm_frequency_hz", 1000), "shorter than the PWM period"),
 ]
 
