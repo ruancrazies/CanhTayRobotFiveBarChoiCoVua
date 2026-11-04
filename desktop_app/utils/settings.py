@@ -46,6 +46,8 @@ _ESP32_LEDC_CHANNELS_PER_TIMER = 2  # Arduino-ESP32 2.x: channel c uses timer (c
 _ESP32_LEDC_TIMERS = 4
 _ADS1115_ADDRESSES = frozenset({0x48, 0x49, 0x4A, 0x4B})
 _ADS1115_CHANNELS = frozenset({0, 1, 2, 3})
+_ADS1115_PGA_FULL_SCALES_V = frozenset({6.144, 4.096, 2.048, 1.024, 0.512, 0.256})  # the six PGA settings of the chip
+_ADS1115_DATA_RATES_SPS = frozenset({8, 16, 32, 64, 128, 250, 475, 860})  # the eight data rates of the chip
 _LEVELS = frozenset({"HIGH", "LOW"})
 _PERCENT_MAX = 100
 _UINT8_MAX = 255  # the firmware stores these in uint8_t / uint16_t / uint32_t constants
@@ -330,11 +332,29 @@ class Ads1115Config:
     address: int
     addr_pin_tied_to: str
     pga_full_scale_v: float
+    enabled: bool
+    data_rate_sps: int
+    i2c_clock_hz: int
+    i2c_timeout_ms: int
+    no_answer_fault_ms: int
 
     def __post_init__(self) -> None:
         if self.address not in _ADS1115_ADDRESSES:
             raise ConfigError(f"electrical.ads1115.address {self.address:#x} is not a valid ADS1115 address")
-        _positive("electrical.ads1115", pga_full_scale_v=self.pga_full_scale_v)
+        if self.pga_full_scale_v not in _ADS1115_PGA_FULL_SCALES_V:
+            raise ConfigError(
+                f"electrical.ads1115.pga_full_scale_v must be one of {sorted(_ADS1115_PGA_FULL_SCALES_V)}, got {self.pga_full_scale_v!r}"
+            )
+        if self.data_rate_sps not in _ADS1115_DATA_RATES_SPS:
+            raise ConfigError(
+                f"electrical.ads1115.data_rate_sps must be one of {sorted(_ADS1115_DATA_RATES_SPS)}, got {self.data_rate_sps!r}"
+            )
+        _positive("electrical.ads1115", i2c_clock_hz=self.i2c_clock_hz, i2c_timeout_ms=self.i2c_timeout_ms)
+        _within("electrical.ads1115", "i2c_clock_hz", self.i2c_clock_hz, 1, _UINT32_MAX)
+        _within("electrical.ads1115", "i2c_timeout_ms", self.i2c_timeout_ms, 1, _UINT16_MAX)
+        _within("electrical.ads1115", "no_answer_fault_ms", self.no_answer_fault_ms, 1, _UINT32_MAX)
+        if not self.i2c_timeout_ms < self.no_answer_fault_ms:
+            raise ConfigError("electrical.ads1115: i2c_timeout_ms must be shorter than no_answer_fault_ms")
 
 
 @dataclass(frozen=True)
@@ -348,8 +368,13 @@ class As5600Config:
     vdd_adc_channel: int
     r_fault_low: float
     r_fault_high: float
+    vdd_min_v: float
     system_error_deg: float
-    calibration_file: str
+    joint1_alpha_k: float
+    joint1_alpha_b_deg: float
+    joint2_beta_k: float
+    joint2_beta_b_deg: float
+    average_samples: int
 
     def __post_init__(self) -> None:
         if self.output_mode != "analog":
@@ -363,7 +388,15 @@ class As5600Config:
             raise ConfigError(f"electrical.as5600: ADC channels must be distinct, got {channels}")
         if not 0.0 <= self.r_fault_low < self.r_fault_high <= 1.0:
             raise ConfigError("electrical.as5600: need 0 <= r_fault_low < r_fault_high <= 1")
-        _positive("electrical.as5600", system_error_deg=self.system_error_deg)
+        _positive("electrical.as5600", system_error_deg=self.system_error_deg, vdd_min_v=self.vdd_min_v)
+        for name in ("joint1_alpha_k", "joint1_alpha_b_deg", "joint2_beta_k", "joint2_beta_b_deg"):
+            value = getattr(self, name)
+            if not math.isfinite(value):
+                raise ConfigError(f"electrical.as5600.{name} must be a finite number, got {value!r}")
+        for name in ("joint1_alpha_k", "joint2_beta_k"):
+            if getattr(self, name) == 0:
+                raise ConfigError(f"electrical.as5600.{name} must not be 0 (the angle would never change)")
+        _within("electrical.as5600", "average_samples", self.average_samples, 1, _UINT8_MAX)
 
 
 @dataclass(frozen=True)
@@ -455,6 +488,11 @@ class ElectricalConfig:
     servo: ServoConfig
 
     def __post_init__(self) -> None:
+        if not self.as5600.vdd_min_v < self.ads1115.pga_full_scale_v:
+            raise ConfigError(
+                f"electrical.as5600.vdd_min_v ({self.as5600.vdd_min_v}) must be below electrical.ads1115.pga_full_scale_v "
+                f"({self.ads1115.pga_full_scale_v}): the ADS1115 must be able to read Vdd"
+            )
         z, servo = self.z_axis.ledc_channel, self.servo.ledc_channel
         if z == servo or _ledc_timer(z) == _ledc_timer(servo):
             raise ConfigError(

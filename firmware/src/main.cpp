@@ -1,11 +1,13 @@
-// Stages 4a, 4b-1 and 4b-2 (S1 to S3): serial commands, joint motion, the Z axis and the gripper. docs/SPEC.md sections
+// Stages 4a, 4b-1 and 4b-2 (S1 to S4): serial commands, joint motion, the Z axis, the gripper and the angle sensors. docs/SPEC.md sections
 // 4.2, 4.3, 5, 10.2.
 //
 // Handles INFO, PING, ENABLE, DISABLE, ESTOP, RESET (4a), MOVE, ACCEL, WAIT, POS (S1), ZUP, ZDOWN, ZSTOP (S2) and GRIP
-// (S3); every other command parses and answers error:1 until its stage (see lib/chessbot_core/src/command_processor.cpp).
+// (S3), with the AS5600 angles in POS (S4); every other command parses and answers error:1 until its stage (see lib/chessbot_core/src/command_processor.cpp).
 // The two joints are driven by FastAccelStepper 0.33.14. Z is a DC motor on an L298: IN1 / IN2 are plain GPIOs and ENA is
 // one LEDC channel (its own timer, not the servo's); the two limit switches are read by an interrupt that stops the motor.
-// The servo has its own LEDC channel and timer and gets NO pulse until the first GRIP. No ADS1115 code exists yet.
+// The servo has its own LEDC channel and timer and gets NO pulse until the first GRIP. The ADS1115 is on I2C (Wire); its
+// registers are read by lib/chessbot_core (ads1115.cpp, sensors.cpp): this file only carries one register read or write per
+// call (WireBus below).
 //
 // The TB6600 ENA pins are NOT given to the library: FastAccelStepper::setEnablePin() drives the pin to the disabled
 // level when it is called (0.33.14 source), which would release a joint at boot. This file drives ENA itself and only
@@ -15,6 +17,7 @@
 // connects it to the pins and to Serial.
 #include <Arduino.h>
 #include <FastAccelStepper.h>
+#include <Wire.h>
 #include <string.h>
 
 // The project headers are included by a path relative to this file, not by bare name: PlatformIO appends the
@@ -154,6 +157,49 @@ void connect_z_axis() {
   attachInterrupt(digitalPinToInterrupt(chessbot::pins::kLimitBottom), on_limit_switch_edge, CHANGE);
 }
 
+// ---- ADS1115 on I2C (SPEC 4.3) -----------------------------------------------------------------------------------------------
+
+// One 16-bit register write or read per call, each one register access with the Wire timeout of settings.yaml
+// (electrical.ads1115.i2c_timeout_ms), so a hung bus blocks the loop for at most that long. false = no acknowledge.
+class WireBus : public chessbot::I2cBus {
+ public:
+  bool write_register(uint8_t address, uint8_t reg, uint16_t value) override {
+    Wire.beginTransmission(address);
+    Wire.write(reg);
+    Wire.write(chessbot::ads1115::word_high_byte(value));
+    Wire.write(chessbot::ads1115::word_low_byte(value));
+    return Wire.endTransmission() == 0;
+  }
+  bool read_register(uint8_t address, uint8_t reg, uint16_t* value) override {
+    Wire.beginTransmission(address);
+    Wire.write(reg);
+    if (Wire.endTransmission() != 0) {
+      return false;
+    }
+    if (Wire.requestFrom(address, chessbot::ads1115::kRegisterBytes) != chessbot::ads1115::kRegisterBytes) {
+      return false;
+    }
+    const int high = Wire.read();
+    const int low = Wire.read();
+    if (high < 0 || low < 0) {
+      return false;
+    }
+    *value = chessbot::ads1115::make_word(static_cast<uint8_t>(high), static_cast<uint8_t>(low));
+    return true;
+  }
+};
+
+WireBus g_wire_bus;
+
+// Start the I2C bus (D21 SDA, D22 SCL) at the configured clock and timeout. Nothing is sent: the scanner does the first register access.
+void connect_sensor_bus() {
+  if (!chessbot::config::kAds1115Enabled) {
+    return;  // BENCH ONLY: the sensors are not used, the bus stays idle
+  }
+  Wire.begin(chessbot::pins::kI2cSda, chessbot::pins::kI2cScl, chessbot::config::kI2cClockHz);
+  Wire.setTimeOut(chessbot::config::kI2cTimeoutMs);
+}
+
 class SerialSink : public ResponseSink {
  public:
   void write_line(const char* line) override {
@@ -236,6 +282,16 @@ class BoardHardware : public HardwareOps {
 
   void drive_z(ZDrive drive, uint8_t duty_percent) override { drive_z_pins(drive, duty_percent); }
   void set_servo_duty(uint32_t duty_ticks) override { write_servo_duty(duty_ticks); }
+
+  // A controlled stop (SENSOR_FAULT): FastAccelStepper::stopMove() brings each joint to rest with its deceleration ramp.
+  void decelerate_joints() override {
+    for (FastAccelStepper* stepper : g_joint) {
+      if (stepper != nullptr) {
+        stepper->stopMove();
+      }
+    }
+  }
+  chessbot::I2cBus* i2c_bus() override { return chessbot::config::kAds1115Enabled ? &g_wire_bus : nullptr; }
   bool limit_actuated(ZLimit limit) override {
     return limit_pin_actuated(limit == ZLimit::kTop ? chessbot::pins::kLimitTop : chessbot::pins::kLimitBottom);
   }
@@ -252,6 +308,7 @@ void setup() {
   hold_boot_levels();  // first, before anything else (SPEC 10.2)
   connect_joint_steppers();
   connect_z_axis();
+  connect_sensor_bus();
   Serial.setRxBufferSize(chessbot::config::kSerialRxBufferBytes);
   Serial.begin(chessbot::config::kBaudRate);
   // No boot banner: every line on the wire must be a protocol response the PC can parse.
@@ -274,6 +331,7 @@ void loop() {
         break;
     }
   }
+  g_processor.poll_sensors(millis());  // one step of the ADS1115 scanner: at most one register access; SENSOR_FAULT stops motion
   g_processor.poll_z(millis());  // the limit switches, the Z ramp and timeout; a Z move's done or alarm
   g_processor.poll_motion();  // a finished MOVE leaves the queue, the next one starts, a WAIT gets its done
   // The heartbeat watchdog (g_processor.tick(millis())) is still NOT enforced: SPEC 12 puts the heartbeat test after

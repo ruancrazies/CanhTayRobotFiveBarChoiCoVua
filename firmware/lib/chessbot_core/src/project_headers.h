@@ -1,4 +1,5 @@
-// The ONLY place the core reaches the project's include/ directory (config.h and protocol.h).
+// The ONLY place the core reaches the project's include/ directory (config.h, pins.h and protocol.h; the core needs pins.h only
+// for the I2C address of the ADS1115).
 //
 // Why a path relative to this file and not #include "config.h":
 //  * PlatformIO does not put the project include/ directory on the include path of libraries in lib/;
@@ -11,6 +12,7 @@
 #define CHESSBOT_PROJECT_HEADERS_H
 
 #include "../../../include/config.h"
+#include "../../../include/pins.h"
 #include "../../../include/protocol.h"
 
 #endif  // CHESSBOT_PROJECT_HEADERS_H

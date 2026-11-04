@@ -84,6 +84,12 @@ class FastAccelStepper {
   }
   int32_t getCurrentPosition() { return host_fas::state().position[index_]; }
   bool isRunning() { return host_fas::state().running[index_]; }
+  // Stop with the deceleration ramp: the stepper keeps running (isRunning) until host_fas::finish(), and its target becomes the
+  // position it has now.
+  void stopMove() {
+    host_arduino::log().push_back("fas" + std::to_string(index_) + ".stopmove");
+    host_fas::state().target[index_] = host_fas::state().position[index_];
+  }
   void forceStop() {
     host_arduino::log().push_back("fas" + std::to_string(index_) + ".forcestop");
     host_fas::state().running[index_] = false;

@@ -13,7 +13,7 @@ written next to it in the file.
 - Per-machine values (Stockfish path, serial port) are overridden in `config/local.yaml` (git-ignored); the
   `STOCKFISH_PATH` environment variable comes first. Neither is shown here.
 
-164 values, 54 of them assumed.
+174 values, 64 of them assumed.
 
 ## geometry
 
@@ -79,18 +79,28 @@ written next to it in the file.
 | `electrical.limit_switches.debounce_ms` | `8` | ms | yes | `kDebounceMs` | debounce window the firmware uses (SPEC 4.3: 5 to 10 ms) |
 | `electrical.ads1115.address` | `72` |  |  | `kAds1115I2cAddress` | I2C address (ADDR pin tied to GND = 0x48) |
 | `electrical.ads1115.addr_pin_tied_to` | `GND` |  |  |  | what the ADDR pin is wired to |
-| `electrical.ads1115.pga_full_scale_v` | `4.096` | V |  |  | PGA full scale (+/- this voltage) |
+| `electrical.ads1115.pga_full_scale_v` | `4.096` | V |  | `kAds1115PgaFullScaleV` | PGA full scale (+/- this voltage); one of 6.144, 4.096, 2.048, 1.024, 0.512, 0.256 (4.096 = PGA code 001) |
+| `electrical.ads1115.enabled` | `true` |  |  | `kAds1115Enabled` | BENCH ONLY. false = the ADS1115 is never read: no !alarm:SENSOR_FAULT, SA and SB of POS stay 0, and a HOME that moves the joints is error:4 (it needs the AS5600 angles). Use it to bring up the joints, Z and the servo before the sensors are wired. true is the SPEC behaviour. |
+| `electrical.ads1115.data_rate_sps` | `128` |  | yes | `kAds1115DataRateSps` | conversion rate of the single-shot reads; one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second |
+| `electrical.ads1115.i2c_clock_hz` | `100000` | Hz | yes | `kI2cClockHz` | I2C clock (D21 SDA, D22 SCL) |
+| `electrical.ads1115.i2c_timeout_ms` | `5` | ms | yes | `kI2cTimeoutMs` | longest a single I2C transaction may block the loop (the Wire timeout); keep it far below no_answer_fault_ms |
+| `electrical.ads1115.no_answer_fault_ms` | `500` | ms | yes | `kSensorNoAnswerMs` | no completed conversion for this long (the chip does not answer, a wire is cut, the bus hangs) raises !alarm:SENSOR_FAULT |
 | `electrical.as5600.output_mode` | `analog` |  |  |  | analog output mode |
 | `electrical.as5600.outs_register` | `0` |  |  |  | OUTS register value (default 00, not programmed) |
 | `electrical.as5600.output_min_percent_vdd` | `0.0` | % of Vdd |  |  | lowest analog output, in percent of Vdd |
 | `electrical.as5600.output_max_percent_vdd` | `100.0` | % of Vdd |  |  | highest analog output, in percent of Vdd |
-| `electrical.as5600.joint1_alpha_adc_channel` | `1` |  |  |  | ADS1115 channel of AS5600 #1 (alpha): A1 |
-| `electrical.as5600.joint2_beta_adc_channel` | `0` |  |  |  | ADS1115 channel of AS5600 #2 (beta): A0 |
-| `electrical.as5600.vdd_adc_channel` | `2` |  |  |  | ADS1115 channel of the Vdd reference: A2 (r = V_OUT / V_A2) |
+| `electrical.as5600.joint1_alpha_adc_channel` | `1` |  |  | `kAdcChannelAlpha` | ADS1115 channel of AS5600 #1 (alpha): A1 |
+| `electrical.as5600.joint2_beta_adc_channel` | `0` |  |  | `kAdcChannelBeta` | ADS1115 channel of AS5600 #2 (beta): A0 |
+| `electrical.as5600.vdd_adc_channel` | `2` |  |  | `kAdcChannelVdd` | ADS1115 channel of the Vdd reference: A2 (r = V_OUT / V_A2) |
 | `electrical.as5600.r_fault_low` | `0.02` |  |  | `kSensorRMin` | r below this value raises !alarm:SENSOR_FAULT |
 | `electrical.as5600.r_fault_high` | `0.98` |  |  | `kSensorRMax` | r above this value raises !alarm:SENSOR_FAULT |
+| `electrical.as5600.vdd_min_v` | `2.5` | V | yes | `kSensorVddMinV` | lowest Vdd (ADS1115 A2) the firmware accepts; below it r = V_OUT / V_A2 means nothing and the read is a SENSOR_FAULT |
 | `electrical.as5600.system_error_deg` | `1.0` | deg |  |  | sensor system error, about +/- this angle: used only for lost-step detection and homing |
-| `electrical.as5600.calibration_file` | `data/calibration/encoder_calibration.json` |  |  |  | per-sensor k and b of theta = k * r * 360 + b |
+| `electrical.as5600.joint1_alpha_k` | `1.0` |  | yes | `kSensorAlphaK` | AS5600 #1 (alpha): theta = k * r * 360 + b. k scales (and may flip) the direction; calibration = edit k and b here, run python -m tools.gen_all and flash again (there is no protocol command for it) |
+| `electrical.as5600.joint1_alpha_b_deg` | `0.0` | deg | yes | `kSensorAlphaBDeg` | AS5600 #1 (alpha): the offset b of theta = k * r * 360 + b |
+| `electrical.as5600.joint2_beta_k` | `1.0` |  | yes | `kSensorBetaK` | AS5600 #2 (beta): theta = k * r * 360 + b (same rule as alpha) |
+| `electrical.as5600.joint2_beta_b_deg` | `0.0` | deg | yes | `kSensorBetaBDeg` | AS5600 #2 (beta): the offset b of theta = k * r * 360 + b |
+| `electrical.as5600.average_samples` | `8` |  | yes | `kSensorAverageSamples` | how many complete scans (A0, A1, A2) are averaged into one reading; a reading is published every this many scans |
 | `electrical.z_axis.driver` | `L298` |  |  |  | Z motor driver |
 | `electrical.z_axis.pwm_frequency_hz` | `10000` | Hz |  | `kZMotorPwmHz` | Z motor PWM frequency (about 10 kHz) |
 | `electrical.z_axis.timeout_factor` | `1.5` |  |  | `kZTimeoutFactor` | per-move Z timeout = this factor x the full-travel time |
@@ -154,7 +164,7 @@ written next to it in the file.
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `firmware.version` | `4b2-s3` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
+| `firmware.version` | `4b3-s4` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
 
 ## commander
 
@@ -273,6 +283,16 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `commander.reply_timeout_ms`
 - `commander.send_timeout_ms`
 - `commander.start_tolerance_deg`
+- `electrical.ads1115.data_rate_sps`
+- `electrical.ads1115.i2c_clock_hz`
+- `electrical.ads1115.i2c_timeout_ms`
+- `electrical.ads1115.no_answer_fault_ms`
+- `electrical.as5600.average_samples`
+- `electrical.as5600.joint1_alpha_b_deg`
+- `electrical.as5600.joint1_alpha_k`
+- `electrical.as5600.joint2_beta_b_deg`
+- `electrical.as5600.joint2_beta_k`
+- `electrical.as5600.vdd_min_v`
 - `electrical.limit_switches.debounce_ms`
 - `electrical.servo.angle_max_deg`
 - `electrical.servo.angle_min_deg`
