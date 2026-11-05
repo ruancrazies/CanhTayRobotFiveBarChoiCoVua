@@ -67,6 +67,11 @@ class SensorScanner {
   double r(uint8_t joint) const { return has_reading_ ? r_[joint] : double{}; }
   SensorFault fault() const { return fault_; }
   uint32_t completed_scans() const { return scans_; }
+  // The value of completed_scans() when the published reading was completed: all the scans of its block are at or before it, and the
+  // last average_samples of them are after it minus average_samples. HOME uses it to be sure a reading was taken with the joints at rest.
+  uint32_t reading_scan() const { return reading_scan_; }
+  uint16_t average_samples() const { return config_.average_samples; }
+  bool usable() const { return enabled_ && fault_ == SensorFault::kNone; }
 
  private:
   enum class State : uint8_t { kStart, kWait, kPoll, kFetch };
@@ -96,6 +101,7 @@ class SensorScanner {
   double r_[kJointCount];
   SensorFault fault_;
   uint32_t scans_;
+  uint32_t reading_scan_;
 };
 
 }  // namespace chessbot

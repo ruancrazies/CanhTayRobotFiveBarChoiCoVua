@@ -16,7 +16,7 @@ namespace config {
 
 // ---- Identity --------------------------------------------------------------------------------
 // firmware.version: FW= of the INFO reply: one token, no spaces, no '='
-constexpr char kFirmwareVersion[] = "4b3-s4";
+constexpr char kFirmwareVersion[] = "4b-s5";
 
 // ---- Serial ----------------------------------------------------------------------------------
 // serial.baud: serial baud rate (SPEC 5: suggested 115200); platformio.ini monitor_speed must equal it (a test checks)
@@ -98,9 +98,15 @@ constexpr uint8_t kZDutyEasedPercent = 40;
 // electrical.z_axis.ease_after_travel_percent: the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint8_t kZEaseAfterTravelPercent = 80;
-// electrical.z_axis.reverse_settle_ms: a ZUP or ZDOWN that arrives while Z moves the other way first brakes Z and waits this long before the motor is driven the other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once
+// electrical.z_axis.reverse_settle_ms: THE Z REVERSAL RULE (ZUP, ZDOWN and the Z part of HOME): a Z command that arrives while Z moves the other way first brakes Z (ENA fully on, IN1 equal IN2) and waits this long before the motor is driven the other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once. The ramp and the timeout of the new move start with the motor
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint16_t kZReverseSettleMs = 100;
+// electrical.z_axis.home_duty_percent: Z motor duty while HOME raises Z to the top switch ("raise slowly"), in percent of full PWM: constant, no ramp, no easing
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint8_t kZHomeDutyPercent = 35;
+// electrical.z_axis.home_timeout_factor: HOME's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kZHomeTimeoutFactor = 3.0f;
 
 // ---- Inputs ----------------------------------------------------------------------------------
 // electrical.limit_switches.debounce_ms: debounce window the firmware uses (SPEC 4.3: 5 to 10 ms)

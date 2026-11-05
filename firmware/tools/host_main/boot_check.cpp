@@ -1,4 +1,4 @@
-// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2, 4b-2 S3, S4) against a recording Arduino stub and a recording model of
+// Host check of src/main.cpp (stages 4a and 4b-1 S1, S2, 4b-2 S3, S4, S5) against a recording Arduino stub and a recording model of
 // FastAccelStepper (tools/host_main/FastAccelStepper.h):
 //  * SPEC 10.2 boot: the first thing setup() does is drive the two TB6600 ENA pins HIGH and the three Z
 //    motor pins LOW, before anything else; nothing is sent at boot; the joint steppers are connected right after,
@@ -15,6 +15,8 @@
 //    scanner reads a fake ADS1115 behind the Wire stub (tools/host_main/Wire.h) one transaction per loop pass, POS reports the
 //    averaged angles, and a chip that stops answering (or a reading out of range) ends in one !alarm:SENSOR_FAULT with the joints
 //    decelerated (stopMove, never forceStop) and the ENA pins untouched.
+//  * HOME and the heartbeat (S5): HOME Z raises Z at the slow homing duty; a full HOME sets the step counters of both joints from the
+//    averaged angles (setCurrentPosition, no pulse, no ENA write); the loop enforces the heartbeat as a controlled stop.
 // Built by tools/run_host_tests.sh together with the real src/main.cpp and lib/chessbot_core.
 #include <unity.h>
 
@@ -48,6 +50,8 @@ size_t index_of(const std::vector<std::string>& log, const std::string& event) {
   }
   return log.size();
 }
+
+bool logged(const std::string& event) { return index_of(host_arduino::log(), event) < host_arduino::log().size(); }
 
 // setup() runs once for the whole file: it is the one boot.
 std::vector<std::string> g_boot_log;
@@ -348,15 +352,38 @@ void test_a_line_split_across_loop_calls_is_reassembled() {
   TEST_ASSERT_EQUAL_STRING("ok\n", Serial.tx.c_str());
 }
 
-void test_no_heartbeat_alarm_is_sent_yet() {
+// S5: the loop enforces the heartbeat. PING arms it; a silent PC is one !alarm:HB_TIMEOUT and a CONTROLLED stop: both joints are asked
+// to decelerate (stopMove, never forceStop), no ENA pin is written, and the device keeps answering.
+void test_the_loop_enforces_the_heartbeat_as_a_controlled_stop_that_leaves_the_ena_pins_alone() {
   boot_once();
-  Serial.tx.clear();
-  Serial.type("PING\n");
+  Serial.type("RESET\nENABLE\nPING\n");
   loop();
   Serial.tx.clear();
-  advance(100u * chessbot::config::kHeartbeatTimeoutMs);
+  host_arduino::log().clear();
+  advance(chessbot::config::kHeartbeatTimeoutMs - 100);
   loop();
-  TEST_ASSERT_TRUE(Serial.tx.empty());
+  TEST_ASSERT_TRUE(Serial.tx.empty());  // the PC is late, not yet silent
+  advance(200);
+  loop();
+  TEST_ASSERT_EQUAL_STRING("!alarm:HB_TIMEOUT\n", Serial.tx.c_str());
+  TEST_ASSERT_TRUE(logged("fas0.stopmove") && logged("fas1.stopmove"));
+  TEST_ASSERT_TRUE(!logged("fas0.forcestop") && !logged("fas1.forcestop"));
+  for (const std::string& event : host_arduino::log()) {
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena1) + " ", 0) != 0);  // the drivers stay enabled
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena2) + " ", 0) != 0);
+  }
+  TEST_ASSERT_TRUE(g_processor.state().drivers_enabled() && !g_processor.state().estop() && !g_processor.state().homed());
+  Serial.tx.clear();
+  advance(10u * chessbot::config::kHeartbeatTimeoutMs);
+  loop();
+  TEST_ASSERT_TRUE(Serial.tx.empty());  // once, not on every pass
+  Serial.type("POS\n");
+  loop();
+  TEST_ASSERT_TRUE(Serial.tx.rfind("POS ", 0) == 0);  // the device waits for the PC and still answers
+  Serial.tx.clear();
+  Serial.type("RESET\n");
+  loop();
+  Serial.tx.clear();
 }
 
 // The driver rules of the phase 4a follow-up through the real main.cpp, the real core and the real BoardHardware: the
@@ -366,17 +393,24 @@ void test_the_driver_gates_answer_through_main_and_write_no_pin() {
   Serial.type("ENABLE\nRESET\n");  // a known start: drivers enabled, no ESTOP
   loop();
   Serial.tx.clear();
-  Serial.type("MOVE A=100 B=50 F=10\nHOME\nHOME Z\nHOME AB\nDISABLE\n");
+  Serial.type("MOVE A=100 B=50 F=10\nHOME Z\nDISABLE\n");
   loop();
-  // enabled and not homed: MOVE is error:4; the HOME forms pass the gates and are the 4a stub (error:1)
-  TEST_ASSERT_EQUAL_STRING("error:4\nerror:1\nerror:1\nerror:1\nok\n", Serial.tx.c_str());
+  // enabled and not homed: MOVE is error:4; HOME Z passes the gates and, with Z at TOP, is finished at once (the other HOME forms
+  // are run through main in test_a_full_home_...)
+  TEST_ASSERT_EQUAL_STRING("error:4\nok\ndone\nok\n", Serial.tx.c_str());
   host_arduino::log().clear();
   Serial.tx.clear();
-  Serial.type("MOVE A=100 B=50 F=10\nHOME\nHOME AB\nHOME Z AB\nHOME Z\nMOVE A=1\nFOO\n");
+  Serial.type("MOVE A=100 B=50 F=10\nHOME\nHOME AB\nHOME Z AB\nMOVE A=1\nFOO\n");
   loop();
-  // disabled: error:6 for MOVE and for a HOME that moves the joints; HOME Z passes (stub); parse errors come first
-  TEST_ASSERT_EQUAL_STRING("error:6\nerror:6\nerror:6\nerror:6\nerror:1\nerror:2\nerror:1\n", Serial.tx.c_str());
+  // disabled: error:6 for MOVE and for a HOME that moves the joints; parse errors come first
+  TEST_ASSERT_EQUAL_STRING("error:6\nerror:6\nerror:6\nerror:6\nerror:2\nerror:1\n", Serial.tx.c_str());
   TEST_ASSERT_TRUE(host_arduino::log().empty());  // no refusal touched a pin, and HOME did not enable the drivers
+  Serial.tx.clear();
+  Serial.type("HOME Z\n");  // needs no joint driver: it runs with the drivers disabled, and still does not enable them
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\ndone\n", Serial.tx.c_str());
+  TEST_ASSERT_TRUE(!logged(w(kTb6600Ena1, HIGH)) && !logged(w(kTb6600Ena2, HIGH)));
+  Serial.tx.clear();
   Serial.tx.clear();
   Serial.type("ESTOP\nMOVE A=100 B=50 F=10\nHOME\nHOME Z\n");
   loop();
@@ -414,7 +448,6 @@ struct GlueBench {
   }
 };
 
-bool logged(const std::string& event) { return index_of(host_arduino::log(), event) < host_arduino::log().size(); }
 
 }  // namespace
 
@@ -880,6 +913,92 @@ void test_a_sensor_fault_decelerates_the_joints_never_forces_them_and_leaves_the
   healthy_chip();
 }
 
+// ---- HOME (S5) ----------------------------------------------------------------------------------------------------
+
+void test_home_z_raises_at_the_slow_homing_duty_and_is_done_at_the_top_switch() {
+  boot_once();
+  set_switches(false, true);  // the carriage is at the bottom (a second processor, so the move does not look like a LIMIT_Z)
+  GlueBench bench;
+  bench.processor.poll_z(2000);
+  bench.processor.poll_z(2020);
+  host_arduino::log().clear();
+  TEST_ASSERT_EQUAL_STRING("ok\n", bench.send("HOME Z").c_str());
+  TEST_ASSERT_TRUE(logged(w(kL298In1, HIGH)) && logged(w(kL298In2, LOW)));  // IN1 = raise
+  TEST_ASSERT_TRUE(logged(ledc(chessbot::z_duty_to_ticks(chessbot::config::kZHomeDutyPercent, chessbot::config::kZMotorPwmResolutionBits))));
+  TEST_ASSERT_TRUE(!logged(ledc(chessbot::z_duty_to_ticks(chessbot::config::kZDutyStartPercent, chessbot::config::kZMotorPwmResolutionBits))));
+  set_switches(false, false);
+  bench.processor.poll_z(2100);
+  bench.processor.poll_z(2200);
+  TEST_ASSERT_TRUE(Serial.tx == "ok\n");  // still raising: no done yet
+  set_switches(true, false);  // the top switch
+  Serial.tx.clear();
+  bench.processor.poll_z(2300);
+  bench.processor.poll_z(2320);
+  TEST_ASSERT_EQUAL_STRING("done\n", Serial.tx.c_str());  // the homed flag of Z is set; the joints were not asked for
+  TEST_ASSERT_TRUE(bench.processor.state().homed_z() && !bench.processor.state().homed_joints());
+  rest_at_top(bench);
+}
+
+void test_a_full_home_sets_the_step_origin_from_the_sensor_angles_without_moving_a_joint() {
+  boot_once();
+  healthy_chip();
+  Serial.type("RESET\nENABLE\n");
+  loop();
+  run_loop_for(50);
+  host_arduino::log().clear();
+  Serial.tx.clear();
+  Serial.type("HOME\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\n", Serial.tx.c_str());  // Z is at TOP already: the joint part starts, no done yet
+  Serial.tx.clear();
+  run_loop_for(2000);
+  TEST_ASSERT_EQUAL_STRING("done\n", Serial.tx.c_str());
+  const chessbot::MotionConfig motion = chessbot::MotionConfig::from_project();
+  TEST_ASSERT_TRUE(logged("fas0.setposition " + std::to_string(chessbot::angle_to_steps(motion, 180.0))));  // alpha: r = 0.5
+  TEST_ASSERT_TRUE(logged("fas1.setposition " + std::to_string(chessbot::angle_to_steps(motion, 90.0))));   // beta: r = 0.25
+  for (const std::string& event : host_arduino::log()) {  // no pulse, no pin: the origin is a counter, not a move
+    TEST_ASSERT_TRUE(event.find("moveto") == std::string::npos && event.find("forcestop") == std::string::npos);
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena1) + " ", 0) != 0);
+    TEST_ASSERT_TRUE(event.rfind("write " + std::to_string(kTb6600Ena2) + " ", 0) != 0);
+  }
+  TEST_ASSERT_TRUE(g_processor.state().homed());
+  Serial.tx.clear();
+  Serial.type("POS\n");
+  loop();
+  TEST_ASSERT_TRUE(Serial.tx.find("A=180 B=90 SA=180 SB=90 NA=" + std::to_string(chessbot::angle_to_steps(motion, 180.0))) != std::string::npos);
+  Serial.type("RESET\n");
+  loop();
+  host_fas::state() = host_fas::State();
+  Serial.tx.clear();
+}
+
+void test_home_with_the_joints_is_error_4_without_usable_sensors_and_a_zstop_aborts_it_without_a_done() {
+  boot_once();
+  healthy_chip();
+  Serial.type("RESET\nENABLE\n");
+  loop();
+  run_loop_for(50);
+  Serial.tx.clear();
+  Serial.type("HOME\nZSTOP\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("ok\nok\n", Serial.tx.c_str());  // the ZSTOP ended the homing
+  Serial.tx.clear();
+  run_loop_for(2000);
+  TEST_ASSERT_TRUE(Serial.tx.empty());  // no done, ever
+  TEST_ASSERT_TRUE(!g_processor.state().homed());
+  host_wire::chip().present = false;
+  run_loop_for(chessbot::config::kSensorNoAnswerMs + 200);  // a SENSOR_FAULT
+  Serial.tx.clear();
+  Serial.type("HOME\nHOME AB\nHOME Z\n");
+  loop();
+  TEST_ASSERT_EQUAL_STRING("error:4\nerror:4\nok\ndone\n", Serial.tx.c_str());  // the angles are needed by the joint forms only
+  healthy_chip();
+  Serial.type("RESET\n");
+  loop();
+  Serial.tx.clear();
+  host_fas::state() = host_fas::State();
+}
+
 void test_the_project_default_is_the_spec_behaviour_a_move_needs_homing() {
   TEST_ASSERT_TRUE(!chessbot::config::kBenchMoveWithoutHoming);
 }
@@ -899,7 +1018,7 @@ int main(int, char**) {
   RUN_TEST(test_in_an_estop_disable_drives_the_ena_pins_low_and_enable_does_not_touch_them);
   RUN_TEST(test_an_overlong_line_gets_one_error_1_and_the_next_line_still_works);
   RUN_TEST(test_a_line_split_across_loop_calls_is_reassembled);
-  RUN_TEST(test_no_heartbeat_alarm_is_sent_yet);
+  RUN_TEST(test_the_loop_enforces_the_heartbeat_as_a_controlled_stop_that_leaves_the_ena_pins_alone);
   RUN_TEST(test_the_driver_gates_answer_through_main_and_write_no_pin);
   RUN_TEST(test_a_move_reaches_the_library_as_speed_acceleration_and_an_absolute_target_per_joint);
   RUN_TEST(test_wait_answers_done_through_the_real_hardware_once_the_joints_arrived);
@@ -919,6 +1038,9 @@ int main(int, char**) {
   RUN_TEST(test_a_chip_that_stops_answering_is_one_sensor_fault_and_reset_brings_the_sensors_back);
   RUN_TEST(test_a_reading_out_of_range_or_a_low_vdd_is_a_sensor_fault);
   RUN_TEST(test_a_sensor_fault_decelerates_the_joints_never_forces_them_and_leaves_the_ena_pins_alone);
+  RUN_TEST(test_home_z_raises_at_the_slow_homing_duty_and_is_done_at_the_top_switch);
+  RUN_TEST(test_a_full_home_sets_the_step_origin_from_the_sensor_angles_without_moving_a_joint);
+  RUN_TEST(test_home_with_the_joints_is_error_4_without_usable_sensors_and_a_zstop_aborts_it_without_a_done);
   RUN_TEST(test_the_project_default_is_the_spec_behaviour_a_move_needs_homing);
   return UNITY_END();
 }

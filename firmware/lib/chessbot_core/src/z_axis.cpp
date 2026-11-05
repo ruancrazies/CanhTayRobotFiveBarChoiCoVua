@@ -21,11 +21,17 @@ ZConfig ZConfig::from_project() {
   config.duty_eased_percent = config::kZDutyEasedPercent;
   config.ease_after_travel_percent = config::kZEaseAfterTravelPercent;
   config.reverse_settle_ms = config::kZReverseSettleMs;
+  config.home_duty_percent = config::kZHomeDutyPercent;
+  config.home_timeout_factor = config::kZHomeTimeoutFactor;
   return config;
 }
 
 uint32_t ZConfig::timeout_ms() const {
   return static_cast<uint32_t>(lround(static_cast<double>(timeout_factor) * static_cast<double>(full_travel_ms)));
+}
+
+uint32_t ZConfig::home_timeout_ms() const {
+  return static_cast<uint32_t>(lround(static_cast<double>(home_timeout_factor) * static_cast<double>(full_travel_ms)));
 }
 
 uint8_t ZConfig::duty_percent(uint32_t elapsed_ms) const {
@@ -67,6 +73,7 @@ ZAxis::ZAxis(const ZConfig& config)
       bottom_(config.debounce_ms),
       drive_(ZDrive::kCoast),
       moving_(false),
+      kind_(ZMoveKind::kNormal),
       toward_top_(false),
       limit_reached_(false),
       pending_(false),
@@ -79,7 +86,7 @@ ZAxis::ZAxis(const ZConfig& config)
       started_ms_(0),
       duty_(0) {}
 
-ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms) {
+ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms, ZMoveKind kind) {
   if (!config_.configured()) {
     return StartResult::kNotConfigured;
   }
@@ -91,10 +98,12 @@ ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms) {
     return StartResult::kAlreadyThere;
   }
   if (moving_ && toward_top == toward_top_) {
+    kind_ = kind;  // the motor is not touched, but the one done is owed to the latest command, with the duty and the timeout of its kind
     return StartResult::kContinuing;  // the move that runs (or waits to start) already goes this way: it carries on, untouched
   }
   const bool reversing = moving_;
   toward_top_ = toward_top;
+  kind_ = kind;
   if (!toward_top) {
     release_expected_ = true;
     release_grace_running_ = false;
@@ -118,7 +127,7 @@ void ZAxis::begin_drive(uint32_t now_ms) {
   pending_ = false;
   limit_reached_ = false;
   started_ms_ = now_ms;
-  duty_ = config_.duty_percent(0);
+  duty_ = kind_ == ZMoveKind::kHoming ? config_.home_duty_percent : config_.duty_percent(0);
 }
 
 void ZAxis::stop() {
@@ -182,15 +191,17 @@ ZEvent ZAxis::poll(uint32_t now_ms, bool top_actuated, bool bottom_actuated) {
     moving_ = false;
     return ZEvent::kDone;
   }
-  if (!limit_reached_) {
-    duty_ = config_.duty_percent(static_cast<uint32_t>(now_ms - started_ms_));
+  if (!limit_reached_) {  // the Z part of HOME runs at one slow duty, with no ramp and no easing
+    duty_ = kind_ == ZMoveKind::kHoming ? config_.home_duty_percent : config_.duty_percent(static_cast<uint32_t>(now_ms - started_ms_));
   }
-  if (static_cast<uint32_t>(now_ms - started_ms_) >= config_.timeout_ms()) {
+  if (static_cast<uint32_t>(now_ms - started_ms_) >= move_timeout_ms()) {
     brake_now();
     return ZEvent::kTimeout;
   }
   return ZEvent::kNone;
 }
+
+uint32_t ZAxis::move_timeout_ms() const { return kind_ == ZMoveKind::kHoming ? config_.home_timeout_ms() : config_.timeout_ms(); }
 
 protocol::ZState ZAxis::state() const {
   if (top_.stable() && !bottom_.stable()) {

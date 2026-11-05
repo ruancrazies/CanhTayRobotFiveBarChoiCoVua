@@ -40,16 +40,15 @@ The model's order is typed out here (OWNER_CHECK_ORDER) and compared with the de
   "0" (see normalise_reply), and dropped from a POS whose expected line does not have them.
 
 Known differences, asserted explicitly instead of ignored:
-* A HOME that passes every gate: the firmware answers error:1 (the stub, nothing queued; HOME is stage 4b-3), the
-  simulator really runs it (``ok``). The driver-gate scripts require exactly that pair of replies, so a HOME that is
-  refused by mistake, or one that sneaks past a gate, is a failure. Without the bench setting a MOVE is always
-  ``error:4`` on both sides (the homed flag cannot be set before HOME exists).
-* ZSTOP is accepted in an ESTOP but is a stub in the firmware (error:1) until stage 4b-2, while the simulator
-  implements it. For it the gate check requires "not error:5" on both sides, and error:1 from the firmware.
-  When a stage implements it, update STUBS_IN_THE_FIRMWARE below.
-* The homed flag is never set on the firmware's wire (HOME is a stub), so "DISABLE clears the homed flag" is not
-  visible there yet. It is unit tested in firmware/test (test_state, test_processor) and in
-  tests/test_esp32_simulator.py.
+* A HOME that passes every gate is ``ok`` on both sides (stage 4b-4, S5: HOME runs in the firmware core too). The
+  driver-gate scripts require exactly that, so a HOME that is refused by mistake, or one that sneaks past a gate, is a
+  failure. Without the bench setting a MOVE is always ``error:4`` on both sides in the gate scripts (they never let a
+  HOME finish); the HOME scripts below do, and show the homed flag.
+* Every command that is accepted in an ESTOP exists in the firmware since stage 4b-1 S2 (ZSTOP included), so
+  STUBS_IN_THE_FIRMWARE is empty; a command that becomes a stub again must be listed there.
+* The HOME scripts (stage 4b-4, S5) show the homed flag on the wire on both sides: set only by a finished full HOME,
+  cleared by an alarm, a DISABLE or an ESTOP (HOMED_AFTER, typed out). The heartbeat watchdog is not scripted here: the
+  replay clock has no PING cadence; it is unit tested in firmware/test/test_home, boot_check and tests/test_esp32_simulator.py.
 
 Usage:  python3 firmware/tools/wire_compat/wire_compat.py [--cxx g++] [--max-length 4] [--firmware-dir DIR]
 Exit status: 0 when everything agrees, 1 on any mismatch, 2 when the replay program cannot be built.
@@ -203,7 +202,7 @@ def model_transcript(script: Sequence[str], firmware_version: str) -> Transcript
             # the queue is never full, so a MOVE is always refused by one of them; HOME may pass (a stub on the firmware).
             reply = model_gate_reply(words, drivers, estop, False, False)
             if reply is None:
-                raise ValueError(f"the model has no answer for {line!r}: it passes every gate (a stage 4a stub on the firmware)")
+                raise ValueError(f"the model has no answer for {line!r}: it passes every gate (HOME is accepted on both sides)")
             replies = (reply,)
         else:
             replies = ("error:2",)  # a known command with a parameter it does not take or an invalid one
@@ -414,12 +413,11 @@ def check_driver_gate(prelude_name: str, line: str, firmware: Transcript, simula
         for side, replies in (("firmware core", fw), ("simulator", sim)):
             if replies != [expected]:
                 problems.append(f"{where} on the {side}: answered {replies}, the model says {expected}")
-    else:  # passed every gate: the 4a firmware stub says error:1, the simulator really runs it
-        if fw != ["error:1"]:
-            problems.append(f"{where} on the firmware core: answered {fw}, expected the error:1 stub (it passes every gate)")
-        # ok, and for a HOME Z that starts with Z already at TOP also the done (the clock never advances here)
-        if not sim or sim[0] != "ok" or any(reply != "done" for reply in sim[1:]):
-            problems.append(f"{where} on the simulator: answered {sim}, expected ok (it passes every gate)")
+    else:  # passed every gate: a HOME is accepted (stage 4b-4, S5: it really runs on both sides)
+        # ok, and for a HOME Z that starts with Z already at TOP also the done (the clock may advance a little here)
+        for side, replies in (("firmware core", fw), ("simulator", sim)):
+            if not replies or replies[0] != "ok" or any(reply != "done" for reply in replies[1:]):
+                problems.append(f"{where} on the {side}: answered {replies}, expected ok (it passes every gate)")
     for side, steps in (("firmware core", firmware), ("simulator", simulator)):
         if steps[-1].drivers != drivers:
             problems.append(f"{where} on the {side}: the drivers went {drivers} -> {steps[-1].drivers}; HOME and MOVE never change them")
@@ -525,10 +523,52 @@ def bench_scripts(queue_depth: int) -> list[BenchScript]:
         ("sensors: a fault in an ESTOP is reported and keeps the ESTOP",
          ("ESTOP", SENSOR_SILENT, MOVE_LINE, "POS"),
          (("!alarm:ESTOP",), ("!alarm:SENSOR_FAULT",), ("error:5",), POS_WITHOUT_READING_AT_ZERO)),
+        # ---- S5: HOME (SPEC 5.1, 5.2, 10.2). The homed flag after each line is typed out in HOMED_AFTER below.
+        ("HOME: Z first, then the joints from the sensor angles; done once, and the flag is set only then",
+         (SENSORS_RUN, "ZDOWN", FINISH, "HOME", FINISH),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_OK, ("done",))),
+        ("HOME Z only: ok, done at the top switch, and the homed flag stays clear",
+         ("ZDOWN", FINISH, "HOME Z", FINISH), (BENCH_OK, ("done",), BENCH_OK, ("done",))),
+        ("HOME AB with Z at TOP: ok, done, but the flag needs a full HOME",
+         (SENSORS_RUN, "HOME AB", FINISH), (BENCH_NOTHING, BENCH_OK, ("done",))),
+        ("HOME needs usable sensors: after a SENSOR_FAULT it is error:4, and nothing changes",
+         (SENSORS_RUN, SENSOR_SILENT, "HOME", FINISH), (BENCH_NOTHING, ("!alarm:SENSOR_FAULT",), ("error:4",), BENCH_NOTHING)),
+        ("a MOVE is error:4 while HOME runs, also with the bench setting, and fine once it is done",
+         (SENSORS_RUN, "ZDOWN", FINISH, "HOME", MOVE_LINE, FINISH, MOVE_LINE),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_OK, ("error:4",), ("done",), BENCH_OK)),
+        ("ZSTOP aborts HOME: no done, never homed", (SENSORS_RUN, "ZDOWN", FINISH, "HOME", "ZSTOP", FINISH),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_OK, BENCH_OK, BENCH_NOTHING)),
+        ("DISABLE aborts HOME: no done, never homed", (SENSORS_RUN, "ZDOWN", FINISH, "HOME", "DISABLE", FINISH),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_OK, BENCH_OK, BENCH_NOTHING)),
+        ("ESTOP aborts HOME: no done, never homed", (SENSORS_RUN, "ZDOWN", FINISH, "HOME", "ESTOP", FINISH),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_OK, ("!alarm:ESTOP",), BENCH_NOTHING)),
+        ("a Z that never reaches the top switch makes HOME end in !alarm:Z_TIMEOUT, never homed",
+         (SENSORS_RUN, "ZDOWN", FINISH, Z_STALL, "HOME", FINISH, "PING"),
+         (BENCH_NOTHING, BENCH_OK, ("done",), BENCH_NOTHING, BENCH_OK, ("!alarm:Z_TIMEOUT",), BENCH_OK)),
+        ("any alarm makes homing mandatory again: HOME, then a SENSOR_FAULT, RESET",
+         (SENSORS_RUN, "HOME", FINISH, SENSOR_SILENT, SENSOR_FIXED, "RESET"),
+         (BENCH_NOTHING, BENCH_OK, ("done",), ("!alarm:SENSOR_FAULT",), BENCH_NOTHING, BENCH_OK)),
         ("a second MOVE starts from where the first arrived",
          (MOVE_LINE, FINISH, "MOVE A=80 B=-10 F=20", FINISH, "POS"),
          (BENCH_OK, BENCH_NOTHING, BENCH_OK, BENCH_NOTHING, ("POS A=80 B=-10 NA=711 NB=-89 Z=TOP", "ok"))),
     ]
+
+
+# The homed flag after each line of a HOME script, typed out (the third witness for the flag; the two sides are also compared
+# with each other for every script). It is set only when a full HOME (Z and the joints) has finished, and any alarm,
+# DISABLE or ESTOP clears it.
+HOMED_AFTER: dict[str, tuple[bool, ...]] = {
+    "HOME: Z first, then the joints from the sensor angles; done once, and the flag is set only then": (False, False, False, False, True),
+    "HOME Z only: ok, done at the top switch, and the homed flag stays clear": (False, False, False, False),
+    "HOME AB with Z at TOP: ok, done, but the flag needs a full HOME": (False, False, False),
+    "HOME needs usable sensors: after a SENSOR_FAULT it is error:4, and nothing changes": (False, False, False, False),
+    "a MOVE is error:4 while HOME runs, also with the bench setting, and fine once it is done": (False, False, False, False, False, True, True),
+    "ZSTOP aborts HOME: no done, never homed": (False, False, False, False, False, False),
+    "DISABLE aborts HOME: no done, never homed": (False, False, False, False, False, False),
+    "ESTOP aborts HOME: no done, never homed": (False, False, False, False, False, False),
+    "a Z that never reaches the top switch makes HOME end in !alarm:Z_TIMEOUT, never homed": (False,) * 7,
+    "any alarm makes homing mandatory again: HOME, then a SENSOR_FAULT, RESET": (False, False, True, False, False, False),
+}
 
 
 def normalise_reply(reply: str, expected: Optional[str] = None) -> str:
@@ -573,6 +613,12 @@ def check_bench(script: BenchScript, firmware: Transcript, simulator: Transcript
                     problems.append(f"bench '{name}', line {index + 1} {step.line!r} on the {side}: a SENSOR_FAULT must keep the drivers, not clear an ESTOP and clear homed (drivers/estop/homed {(step.drivers, step.estop, step.homed)})")
                 if before is not None and step.estop != before.estop:
                     problems.append(f"bench '{name}', line {index + 1} {step.line!r} on the {side}: a SENSOR_FAULT must not change the ESTOP flag")
+    typed_out = HOMED_AFTER.get(name)
+    if typed_out is not None:
+        for side, steps in (("firmware core", firmware), ("simulator", simulator)):
+            got_flags = tuple(step.homed for step in steps)
+            if got_flags != typed_out:
+                problems.append(f"bench '{name}' on the {side}: the homed flag after each line is {list(got_flags)}, expected {list(typed_out)}")
     for index, (fw, sim) in enumerate(zip(firmware, simulator)):
         if (fw.drivers, fw.estop, fw.homed) != (sim.drivers, sim.estop, sim.homed):
             problems.append(f"bench '{name}', line {index + 1} {fw.line!r}: state firmware drivers/estop/homed {(fw.drivers, fw.estop, fw.homed)} != simulator {(sim.drivers, sim.estop, sim.homed)}")
@@ -647,7 +693,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for problem in report.bench_problems:
         sys.stdout.write(f"BENCH: {problem}\n")
     if report.ok:
-        sys.stdout.write(f"WIRE COMPAT OK: {report.scripts} scripts, C++ core == simulator == model; ESTOP gate checked for all {len(COMMAND_ORDER)} commands; driver gates checked ({len(GATE_PRELUDES)} preludes x {len(GATE_LINES)} lines); {report.bench_scripts} bench scripts (MOVE without HOME)\n")
+        sys.stdout.write(f"WIRE COMPAT OK: {report.scripts} scripts, C++ core == simulator == model; ESTOP gate checked for all {len(COMMAND_ORDER)} commands; driver gates checked ({len(GATE_PRELUDES)} preludes x {len(GATE_LINES)} lines); {report.bench_scripts} bench scripts (MOVE without HOME, S4 sensors, S5 HOME)\n")
         return 0
     sys.stdout.write(f"WIRE COMPAT FAILED: {len(report.mismatches)} mismatching scripts, {len(report.gate_problems)} gate problems, {len(report.bench_problems)} bench problems\n")
     return 1

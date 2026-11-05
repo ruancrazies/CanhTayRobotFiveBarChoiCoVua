@@ -33,6 +33,8 @@ ZConfig test_config() {
   config.duty_eased_percent = 40;
   config.ease_after_travel_percent = 80;
   config.reverse_settle_ms = 100;
+  config.home_duty_percent = 30;      // HOME raises Z at this constant duty
+  config.home_timeout_factor = 3.0f;  // HOME's Z phase: 15000 ms
   return config;
 }
 
@@ -524,6 +526,141 @@ void test_the_settling_time_survives_the_millisecond_counter_wrapping() {
   TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));  // across 0xFFFFFFFF -> 0
 }
 
+// ---- the reversal rule applies to every kind of Z move; a motor at rest does not wait ---------------------------------------
+
+void test_a_move_started_while_the_motor_is_at_rest_does_not_wait() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.z.stop();  // at rest, braked
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kStarted), static_cast<int>(rig.z.start(false, rig.now)));  // the opposite direction, but nothing is spinning
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
+}
+
+void test_the_top_switch_never_counts_as_a_release_during_the_reversal_of_a_raise_into_a_lower() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(100);
+  rig.top = true;  // the carriage reaches the top switch, then ZDOWN comes before the debounced done
+  rig.run(3);
+  rig.z.start(false, rig.now);
+  rig.run(150);
+  TEST_ASSERT_EQUAL(0, rig.limit_z);
+  rig.top = false;  // it leaves the top switch once the lowering has really started
+  rig.run(100);
+  TEST_ASSERT_EQUAL(0, rig.limit_z);
+}
+
+// ---- the homing move (the Z part of HOME) ---------------------------------------------------------------------------
+
+void test_a_homing_move_raises_at_the_constant_slow_duty_without_ramp_or_easing() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_TRUE(rig.z.homing_move());
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());
+  rig.run(600);
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());  // no ramp
+  rig.run(4000);
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());  // no easing near the end of the travel
+  rig.top = true;
+  rig.run(20);
+  TEST_ASSERT_EQUAL(1, rig.done);
+}
+
+void test_a_homing_move_has_its_own_longer_timeout() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  rig.run(7500);
+  TEST_ASSERT_EQUAL(0, rig.timeout);  // a ZUP would have timed out here
+  rig.run(7500);
+  TEST_ASSERT_EQUAL(1, rig.timeout);  // 3.0 x 5000 ms
+  TEST_ASSERT_TRUE(!rig.z.homing_move());
+}
+
+void test_a_homing_move_replacing_a_lowering_move_obeys_the_reversal_rule() {
+  Rig rig;
+  rig.top = true;
+  rig.run(20);
+  rig.z.start(false, rig.now);
+  rig.top = false;
+  rig.run(500);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kReversing), static_cast<int>(rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming)));
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(99);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(1);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));  // 100 ms later, the same wait as for a ZUP
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());
+  TEST_ASSERT_TRUE(rig.z.homing_move());
+}
+
+void test_the_timeout_of_a_homing_move_after_a_reversal_starts_when_the_motor_does() {
+  Rig rig;
+  rig.top = true;
+  rig.run(20);
+  rig.z.start(false, rig.now);
+  rig.top = false;
+  rig.run(500);
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  rig.run(100 + 14999);  // the 100 ms settling time do not count: the motor was started at 100 ms
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+  rig.run(1);
+  TEST_ASSERT_EQUAL(1, rig.timeout);  // 3.0 x 5000 ms after the motor started, the same rule as for ZUP / ZDOWN
+}
+
+void test_a_homing_command_in_the_direction_z_already_moves_takes_the_move_over_without_restarting_it() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);  // a ZUP runs
+  rig.run(1000);
+  TEST_ASSERT_EQUAL_UINT8(70, rig.z.duty_percent());  // its ramp is over
+  TEST_ASSERT_TRUE(!rig.z.homing_move());
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kContinuing), static_cast<int>(rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming)));
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));  // the motor is not touched
+  TEST_ASSERT_TRUE(rig.z.homing_move());  // the one done is the HOME's now
+  rig.run(1);
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());  // at the slow duty of its kind
+  rig.run(13998);  // 14999 ms after the ZUP began: no new timeout was started, and the one of a homing move is 15000 ms
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+  rig.run(1);
+  TEST_ASSERT_EQUAL(1, rig.timeout);
+}
+
+void test_a_homing_move_that_took_over_a_running_zup_ends_in_a_single_done() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(300);
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  rig.top = true;
+  rig.run(30);
+  TEST_ASSERT_EQUAL(1, rig.done);
+  rig.run(20000);
+  TEST_ASSERT_EQUAL(1, rig.done);
+  TEST_ASSERT_EQUAL(0, rig.timeout);
+}
+
+void test_a_zup_in_the_direction_of_a_homing_move_takes_the_move_over() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  rig.run(2000);
+  TEST_ASSERT_TRUE(rig.z.homing_move());
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());
+  TEST_ASSERT_EQUAL(static_cast<int>(ZAxis::StartResult::kContinuing), static_cast<int>(rig.z.start(true, rig.now)));
+  TEST_ASSERT_TRUE(!rig.z.homing_move());  // the move is a ZUP now, and its done is a ZUP's
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+  rig.run(1);
+  TEST_ASSERT_EQUAL_UINT8(70, rig.z.duty_percent());  // the duty of a ZUP that has run 2001 ms
+  rig.top = true;
+  rig.run(30);
+  TEST_ASSERT_EQUAL(1, rig.done);
+}
+
 // ---- LIMIT_Z ------------------------------------------------------------------------------------------------------
 
 void test_both_switches_actuated_is_limit_z_once_and_brakes() {
@@ -703,6 +840,15 @@ int main(int, char**) {
   RUN_TEST(test_a_reset_during_the_settling_time_cancels_the_reversal_too);
   RUN_TEST(test_without_a_settling_time_a_reversal_drives_the_other_way_at_once);
   RUN_TEST(test_the_settling_time_survives_the_millisecond_counter_wrapping);
+  RUN_TEST(test_a_move_started_while_the_motor_is_at_rest_does_not_wait);
+  RUN_TEST(test_the_top_switch_never_counts_as_a_release_during_the_reversal_of_a_raise_into_a_lower);
+  RUN_TEST(test_a_homing_move_raises_at_the_constant_slow_duty_without_ramp_or_easing);
+  RUN_TEST(test_a_homing_move_has_its_own_longer_timeout);
+  RUN_TEST(test_a_homing_move_replacing_a_lowering_move_obeys_the_reversal_rule);
+  RUN_TEST(test_the_timeout_of_a_homing_move_after_a_reversal_starts_when_the_motor_does);
+  RUN_TEST(test_a_homing_command_in_the_direction_z_already_moves_takes_the_move_over_without_restarting_it);
+  RUN_TEST(test_a_homing_move_that_took_over_a_running_zup_ends_in_a_single_done);
+  RUN_TEST(test_a_zup_in_the_direction_of_a_homing_move_takes_the_move_over);
   RUN_TEST(test_both_switches_actuated_is_limit_z_once_and_brakes);
   RUN_TEST(test_both_switches_again_after_a_reset_is_a_new_limit_z);
   RUN_TEST(test_the_releases_after_a_limit_z_are_not_new_alarms_until_reset);

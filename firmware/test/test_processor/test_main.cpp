@@ -46,6 +46,11 @@ struct FakeHardware : chessbot::HardwareOps {
   std::vector<std::string> events;  // every hardware call, in order: "pulses", "halt", "drivers=0", "drivers=1"
   int halts = 0;
   int joint_stops = 0;
+  int decelerations = 0;
+  void decelerate_joints() override {
+    ++decelerations;
+    events.push_back("decelerate");
+  }
   void set_drivers_enabled(bool enabled) override {
     driver_calls.push_back(enabled);
     events.push_back(enabled ? "drivers=1" : "drivers=0");
@@ -438,19 +443,16 @@ void test_a_bad_frame_is_error_1() {
 
 // ---- stubs ---------------------------------------------------------------------------------------
 
-void test_every_not_yet_implemented_command_parses_and_answers_error_1() {
+void test_no_command_is_a_stub_any_more_home_answers_through_its_gates() {
   Bench bench;
-  // MOVE, ACCEL, WAIT and POS are real since S1 (test/test_motion), ZUP, ZDOWN and ZSTOP since S2 (test/test_zcommands),
-  // GRIP since S3 (test/test_servo).
-  const char* stubs[] = {"HOME", "HOME Z", "HOME AB"};
-  for (const char* line : stubs) {
-    expect(bench.send(line), {"error:1"}, line);
-  }
-  // A stub does nothing: no pin, no flag, no queue entry.
-  TEST_ASSERT_TRUE(bench.hardware.driver_calls.empty());
+  // HOME is real since S5 (test/test_home). This bench has no sensors, so a HOME that moves the joints is error:4 (it needs the
+  // angles); HOME Z needs none and, with Z at TOP, is finished at once.
+  expect(bench.send("HOME"), {"error:4"}, "HOME without sensors");
+  expect(bench.send("HOME AB"), {"error:4"}, "HOME AB without sensors");
+  expect(bench.send("HOME Z AB"), {"error:4"}, "HOME Z AB without sensors");
+  expect(bench.send("HOME Z"), {"ok", "done"}, "HOME Z");
+  TEST_ASSERT_TRUE(bench.hardware.driver_calls.empty());  // HOME never touches the ENA pins
   TEST_ASSERT_EQUAL_INT(0, bench.hardware.halts);
-  TEST_ASSERT_TRUE(bench.processor.queue().empty());
-  TEST_ASSERT_TRUE(!bench.processor.state().homed());
   TEST_ASSERT_TRUE(!bench.processor.watchdog().armed());
 }
 
@@ -458,7 +460,7 @@ void test_the_stubs_are_exactly_the_commands_that_are_not_yet_implemented() {
   // Guards the report: a command that is neither implemented nor answered error:1 would be a surprise.
   // MOVE is "implemented" for this test: with the drivers enabled and the arm not homed the gates answer error:4,
   // never the error:1 of a stub.
-  const char* implemented[] = {"INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", "MOVE", "ACCEL", "WAIT", "POS", "ZUP", "ZDOWN", "ZSTOP", "GRIP"};
+  const char* implemented[] = {"INFO", "PING", "ENABLE", "DISABLE", "ESTOP", "RESET", "MOVE", "ACCEL", "WAIT", "POS", "ZUP", "ZDOWN", "ZSTOP", "GRIP", "HOME"};
   Bench bench;
   for (uint8_t c = 0; c < protocol::kCommandCount; ++c) {
     const std::string name = protocol::kCommands[c].name;
@@ -541,7 +543,7 @@ void test_a_home_that_moves_the_joints_is_error_6_while_the_drivers_are_disabled
 void test_home_z_is_not_gated_by_the_drivers_and_never_enables_them() {
   Bench bench;
   bench.send("DISABLE");
-  expect(bench.send("HOME Z"), {"error:1"}, "HOME Z with the drivers disabled");  // the stub: it got past the gates
+  expect(bench.send("HOME Z"), {"ok", "done"}, "HOME Z with the drivers disabled");  // it got past the gates; Z is at TOP
   TEST_ASSERT_TRUE(!bench.processor.state().drivers_enabled());
   TEST_ASSERT_EQUAL_INT(1, bench.hardware.driver_calls.size());  // only the DISABLE touched the pins
 }
@@ -617,7 +619,9 @@ void test_every_combination_of_estop_drivers_homed_and_queue_matches_the_oracle(
       const std::string text = line;
       const bool is_move = text == "MOVE A=1 B=2 F=3";
       const bool needs_drivers = is_move || text == "HOME" || text == "HOME AB" || text == "HOME Z AB";
-      const char* want = is_move ? "ok" : "error:1";  // passed every gate: a MOVE is queued (S1), HOME is still a stub
+      // Passed every gate: a MOVE is queued; HOME Z starts (and is done at once with Z at TOP); a HOME that moves the joints
+      // reaches check 5 and is refused there because this bench has no sensors to give it the angles.
+      const char* want = is_move ? "ok" : (text == "HOME Z" ? "ok" : "error:4");
       if (estop) {
         want = "error:5";
       } else if (needs_drivers && !drivers) {
@@ -628,7 +632,8 @@ void test_every_combination_of_estop_drivers_homed_and_queue_matches_the_oracle(
         want = "error:3";
       }
       const std::vector<std::string> got = bench.send(line);
-      if (!same(got, {want})) {
+      const bool first_reply_only = text == "HOME Z" && std::string(want) == "ok";  // its done follows the ok
+      if (first_reply_only ? (got.size() != 2 || got[0] != "ok" || got[1] != "done") : !same(got, {want})) {
         const std::string message = text + " estop=" + std::to_string(estop) + " drivers=" + std::to_string(drivers) +
                                     " homed=" + std::to_string(homed) + " full=" + std::to_string(full) + " want " + want +
                                     " got " + (got.empty() ? "nothing" : got[0]);
@@ -715,7 +720,8 @@ void test_heartbeat_timeout_stops_motion_keeps_the_drivers_and_sends_the_alarm_o
   TEST_ASSERT_TRUE(bench.sink.lines.empty());  // not yet
   bench.processor.tick(bench.now + chessbot::config::kHeartbeatTimeoutMs + 1);
   expect(bench.sink.lines, {"!alarm:HB_TIMEOUT"}, "tick after the timeout");
-  TEST_ASSERT_EQUAL_INT(1, bench.hardware.halts);
+  TEST_ASSERT_EQUAL_INT(1, bench.hardware.decelerations);  // a controlled stop: the joints ramp down ...
+  TEST_ASSERT_EQUAL_INT(0, bench.hardware.halts);          // ... they are not halted
   TEST_ASSERT_TRUE(bench.hardware.driver_calls.empty());
   TEST_ASSERT_TRUE(bench.processor.state().drivers_enabled());
   TEST_ASSERT_TRUE(!bench.processor.state().estop());
@@ -787,7 +793,7 @@ int main(int, char**) {
   RUN_TEST(test_bad_parameters_are_error_2);
   RUN_TEST(test_blank_lines_get_no_reply);
   RUN_TEST(test_a_bad_frame_is_error_1);
-  RUN_TEST(test_every_not_yet_implemented_command_parses_and_answers_error_1);
+  RUN_TEST(test_no_command_is_a_stub_any_more_home_answers_through_its_gates);
   RUN_TEST(test_the_stubs_are_exactly_the_commands_that_are_not_yet_implemented);
   RUN_TEST(test_no_heartbeat_alarm_before_the_first_ping);
   RUN_TEST(test_heartbeat_timeout_stops_motion_keeps_the_drivers_and_sends_the_alarm_once);

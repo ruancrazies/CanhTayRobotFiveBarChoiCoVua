@@ -47,7 +47,8 @@ SensorScanner::SensorScanner(I2cBus* bus, const SensorConfig& config, const Ads1
       angle_deg_{0, 0},
       r_{0, 0},
       fault_(SensorFault::kNone),
-      scans_(0) {}
+      scans_(0),
+      reading_scan_(0) {}
 
 void SensorScanner::restart(uint32_t now_ms) {
   started_ = true;
@@ -153,6 +154,7 @@ void SensorScanner::finish_scan() {
     }
     block_count_ = 0;
     has_reading_ = true;
+    reading_scan_ = scans_;
   }
 }
 

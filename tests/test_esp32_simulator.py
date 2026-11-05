@@ -232,7 +232,8 @@ def test_both_joints_finish_together() -> None:
     assert bench.sim.joint_deg == (170.0, 40.0)
 
 
-def test_pos_follows_the_move_and_counts_steps_from_the_power_up_angle() -> None:
+def test_pos_follows_the_move_and_counts_steps_from_the_origin_homing_set() -> None:
+    """After HOME the step counters are ABSOLUTE: the origin was set from the sensor angles (SPEC 10.2), so NA is the steps of A."""
     bench = Bench()
     bench.home()
     bench.send("MOVE A=180 B=30 F=30")  # 1 s
@@ -240,9 +241,17 @@ def test_pos_follows_the_move_and_counts_steps_from_the_power_up_angle() -> None
     pos = bench.pos()
     assert float(pos["A"]) == pytest.approx(165.0) and float(pos["SA"]) == pytest.approx(165.0)
     ppr = bench.config.pulses_per_rev
-    assert int(pos["NA"]) == round(ppr * 15.0 / 360.0) and pos["NB"] == "0"
+    assert int(pos["NA"]) == round(ppr * 165.0 / 360.0) and int(pos["NB"]) == round(ppr * 30.0 / 360.0)
     bench.advance(0.5)
-    assert int(bench.pos()["NA"]) == round(ppr * 30.0 / 360.0)
+    assert int(bench.pos()["NA"]) == round(ppr * 180.0 / 360.0)
+
+
+def test_pos_counts_steps_from_the_power_up_angle_until_homing() -> None:
+    bench = Bench()
+    bench.send("DISABLE", "ENABLE")
+    ppr = bench.config.pulses_per_rev
+    assert bench.pos()["NA"] == "0" and bench.pos()["NB"] == "0"  # step 0 is where the arm was at power-up
+    assert ppr > 0
 
 
 def test_queued_moves_run_back_to_back_without_gaps() -> None:
@@ -450,7 +459,8 @@ def test_a_z_timeout_during_homing_aborts_it() -> None:
     bench = Bench(initial_z="BOTTOM")
     bench.sim.inject_z_stall()
     assert bench.send("HOME") == ["ok"]
-    assert bench.advance(1.5) == ["!alarm:Z_TIMEOUT"]
+    assert bench.advance(bench.config.z_timeout_s) == []  # a ZUP would have timed out here: HOME's Z part is slower
+    assert bench.advance(bench.config.home_timeout_s - bench.config.z_timeout_s) == ["!alarm:Z_TIMEOUT"]
     assert bench.advance(10.0) == [] and not bench.sim.homed
 
 
@@ -792,6 +802,62 @@ def test_with_the_sensors_disabled_nothing_can_fault_and_a_homing_of_the_joints_
 
 def test_the_sensors_are_enabled_by_default_as_in_settings_yaml() -> None:
     assert sim_config().sensors_enabled is get_settings().electrical.ads1115.enabled is True
+
+
+# --------------------------------------------------------------------------- #
+# S5: HOME and the reversal rule
+# --------------------------------------------------------------------------- #
+
+
+def test_a_home_whose_z_part_replaces_a_lowering_move_obeys_the_same_rule() -> None:
+    bench = Bench()
+    bench.send("ZDOWN")
+    bench.advance(0.5)
+    assert bench.send("HOME Z") == ["ok"]
+    settle = bench.config.z_reverse_settle_s
+    assert bench.advance(0.5 + settle - 0.01) == []
+    assert bench.advance(0.01) == ["done"]
+
+
+def test_a_move_is_error_4_while_a_home_runs_even_with_the_bench_setting() -> None:
+    bench = Bench(initial_z="BOTTOM", bench_move_without_homing=True)
+    assert bench.send("HOME") == ["ok"]
+    assert bench.send(MOVE_10) == ["error:4"]  # Z phase
+    bench.advance(bench.config.z_travel_s + bench.config.home_joints_s / 2)  # the joint phase is running
+    assert bench.send(MOVE_10) == ["error:4"]
+    assert bench.advance(bench.config.home_joints_s) == ["done"]
+    assert bench.send(MOVE_10) == ["ok"]
+
+
+def test_homing_sets_the_step_origin_from_the_sensors_so_lost_steps_are_forgotten() -> None:
+    bench = Bench()
+    bench.home()
+    bench.sim.inject_step_loss(3.5)
+    bench.lines()
+    bench.send("RESET")
+    bench.sim.inject_step_loss(3.5)
+    bench.lines()
+    pos = bench.pos()
+    assert float(pos["SA"]) - float(pos["A"]) == pytest.approx(3.5)
+    bench.send("RESET", "HOME")
+    bench.advance(bench.config.z_travel_s + bench.config.home_joints_s)
+    pos = bench.pos()
+    assert float(pos["A"]) == pytest.approx(float(pos["SA"]))  # the sensors are the truth: steps and angles agree again
+    assert int(pos["NA"]) == round(bench.config.pulses_per_rev * float(pos["A"]) / 360.0)
+
+
+def test_homing_is_an_abort_for_zstop_a_new_z_move_disable_and_the_heartbeat() -> None:
+    for abort in ("ZSTOP", "ZDOWN", "DISABLE"):
+        bench = Bench(initial_z="BOTTOM")
+        assert bench.send("HOME") == ["ok"]
+        bench.advance(0.3)
+        bench.send(abort)
+        bench.advance(20.0)
+        assert not bench.sim.homed, abort
+    bench = Bench(initial_z="BOTTOM")
+    bench.send("PING", "HOME")
+    assert bench.advance(bench.config.heartbeat_timeout_s + 0.1) == ["!alarm:HB_TIMEOUT"]
+    assert bench.advance(20.0) == [] and not bench.sim.homed and bench.sim.drivers_enabled
 
 
 def test_step_loss_shows_in_the_sensor_angle_and_forces_homing() -> None:

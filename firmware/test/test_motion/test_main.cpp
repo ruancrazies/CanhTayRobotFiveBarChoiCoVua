@@ -75,6 +75,10 @@ struct FakeHardware : chessbot::HardwareOps {
     events.push_back("pulses");
     running = false;
   }
+  void decelerate_joints() override {  // a controlled stop: the heartbeat and the sensor fault use it
+    events.push_back("decelerate");
+    running = false;
+  }
   bool fail_next_start = false;
   bool start_joint_move(const JointMove& move) override {
     if (fail_next_start) {
@@ -620,7 +624,7 @@ void test_a_heartbeat_timeout_stops_a_running_move_keeps_the_drivers_and_cancels
   TEST_ASSERT_TRUE(!bench.hardware.running);
   TEST_ASSERT_TRUE(bench.processor.queue().empty());
   TEST_ASSERT_TRUE(bench.processor.state().drivers_enabled());
-  TEST_ASSERT_EQUAL_STRING("halt", bench.hardware.events[0].c_str());  // no "drivers=" event: the ENA pins stay as they are
+  TEST_ASSERT_EQUAL_STRING("decelerate", bench.hardware.events[0].c_str());  // a ramp, not a halt; no "drivers=" event: the ENA pins stay
   TEST_ASSERT_EQUAL_INT(1, bench.hardware.events.size());
   expect(bench.poll(), {}, "no done");
 }

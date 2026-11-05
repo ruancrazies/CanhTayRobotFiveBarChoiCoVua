@@ -46,12 +46,16 @@ struct ZConfig {
   uint8_t duty_eased_percent;      // duty near the end of the travel
   uint8_t ease_after_travel_percent;  // the duty drops to the eased value after this share of full_travel_ms
   uint16_t reverse_settle_ms;      // electrical.z_axis.reverse_settle_ms: brake for this long before Z is driven the other way; 0 = at once
+  uint8_t home_duty_percent;       // electrical.z_axis.home_duty_percent: the constant, slow duty of the Z part of HOME
+  float home_timeout_factor;       // electrical.z_axis.home_timeout_factor: the Z part of HOME gives up after this factor times full_travel_ms
 
   static ZConfig from_project();
 
   bool configured() const { return full_travel_ms != 0; }
   // The per-move timeout: timeout_factor times the full-travel time.
   uint32_t timeout_ms() const;
+  // The timeout of the Z part of HOME: home_timeout_factor times the full-travel time (it runs at the slow duty).
+  uint32_t home_timeout_ms() const;
   // The duty of a move that has been running for ``elapsed_ms``: a linear ramp from the start to the peak duty, then the
   // eased duty once the move has run ease_after_travel_percent of the full-travel time (that rule wins over the ramp).
   uint8_t duty_percent(uint32_t elapsed_ms) const;
@@ -85,6 +89,11 @@ enum class ZEvent : uint8_t {
   kLimitZ,   // both switches actuated, or Z left TOP without a command: Z is braked, emergency stop, !alarm:LIMIT_Z (once, until reset())
 };
 
+// What a Z move is for. A homing move (the Z part of HOME) raises Z at the constant home_duty_percent, without ramp and without
+// easing, and has its own timeout; its done belongs to the HOME (the processor), not to a ZUP / ZDOWN. The reversal rule is the same
+// for both kinds.
+enum class ZMoveKind : uint8_t { kNormal, kHoming };
+
 class ZAxis {
  public:
   explicit ZAxis(const ZConfig& config = ZConfig::from_project());
@@ -95,15 +104,20 @@ class ZAxis {
   // direction Z already moves, so nothing changes.
   enum class StartResult : uint8_t { kStarted, kAlreadyThere, kNotConfigured, kReversing, kContinuing };
 
-  // ZUP (``toward_top``) or ZDOWN. Z already at the target limit (debounced) starts nothing: kAlreadyThere, and the caller
-  // answers ok and done at once.
+  // ZUP (``toward_top``), ZDOWN, or the Z part of HOME (``kind``). Z already at the target limit (debounced) starts nothing:
+  // kAlreadyThere, and the caller answers ok and done at once.
   //
   // A move that is running (or that is waiting out a reversal) and goes the SAME way is not restarted: no new ramp, no new timeout,
   // and the one done is owed to the latest command (kContinuing). A command AGAINST it brakes Z at once and starts the motor the
   // other way only after reverse_settle_ms: the replaced move never sends its done, and the ramp and the timeout of the new move
   // start with the motor (kReversing). A command during the wait changes the target but not the wait. With reverse_settle_ms = 0
   // the motor is driven the other way at once (kStarted).
-  StartResult start(bool toward_top, uint32_t now_ms);
+  //
+  // THE ONE REVERSAL RULE applies to ZUP, ZDOWN and the Z part of HOME alike (``kind`` only changes the duty and the timeout).
+  // A command in the direction Z already moves restarts nothing (no ramp, no timeout, the motor is not touched), but the move is
+  // from then on the latest command's: ``kind`` is adopted, so the one done belongs to the latest command and the duty and the
+  // timeout are those of its kind.
+  StartResult start(bool toward_top, uint32_t now_ms, ZMoveKind kind = ZMoveKind::kNormal);
   // ZSTOP, ESTOP, RESET and the heartbeat: stop and brake at once; a pending done is cancelled. Always leaves the brake on.
   void stop();
   // RESET: stop, and forget a latched LIMIT_Z so the next fault is reported again.
@@ -115,6 +129,8 @@ class ZAxis {
   protocol::ZState state() const;
   // True while a move is owed its done: running, or braked and waiting out the settling time of a reversal.
   bool moving() const { return moving_; }
+  // The move that is running (or waiting out the reversal) is the Z part of HOME.
+  bool homing_move() const { return moving_ && kind_ == ZMoveKind::kHoming; }
   ZDrive drive() const { return drive_; }
   uint8_t duty_percent() const;
   const ZConfig& config() const { return config_; }
@@ -127,12 +143,15 @@ class ZAxis {
   }
   // Drive the motor towards toward_top_ from the start of the ramp; the timeout runs from now.
   void begin_drive(uint32_t now_ms);
+  // The timeout of the move that is running: the normal one, or the longer one of the Z part of HOME.
+  uint32_t move_timeout_ms() const;
 
   ZConfig config_;
   LimitDebouncer top_;
   LimitDebouncer bottom_;
   ZDrive drive_;
   bool moving_;         // a move is owed its done: it is running, or it waits for the end of a reversal's settling time
+  ZMoveKind kind_;      // what the move that is (or was last) running is for: it decides the duty, the timeout and whose done it is
   bool toward_top_;     // the direction of the move that is (or was last) running, or that the reversal waits to start
   bool limit_reached_;  // the raw reading of the target switch has stopped the motor; waiting for the debounce
   bool pending_;        // a reversal: Z is braked and the motor is driven towards toward_top_ once reverse_settle_ms has passed

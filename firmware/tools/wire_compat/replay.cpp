@@ -123,6 +123,10 @@ class FakeHardware : public chessbot::HardwareOps {
     running_ = true;
     return true;
   }
+  void set_joint_origin(uint8_t joint, int32_t steps) override {  // HOME: the step counter becomes the sensor angle
+    steps_[joint] = steps;
+    target_[joint] = steps;
+  }
   bool joints_running() override { return running_; }
   int32_t joint_steps_issued(uint8_t joint) override { return steps_[joint]; }
   void finish() {
@@ -146,7 +150,7 @@ constexpr uint32_t kRangeMs = 1000;    // more than a block of scans at the rate
 constexpr uint32_t kLineMs = 100;     // the clock advance of one command line (more than the debounce window)
 constexpr uint32_t kFinishStepMs = 100;
 constexpr int kAdvanceSteps = 3;      // "@advance": 300 ms
-constexpr int kFinishSteps = 100;     // "@finish" lets 10 s pass in steps: more than the Z timeout (1.5 x the full travel)
+constexpr int kFinishSteps = 200;     // "@finish" lets 20 s pass in steps: more than the HOME Z timeout (3 x the full travel)
 
 chessbot::MotionConfig motion_config(bool bench) {
   chessbot::MotionConfig motion = chessbot::MotionConfig::from_project();

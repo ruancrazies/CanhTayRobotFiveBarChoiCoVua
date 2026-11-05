@@ -88,6 +88,7 @@ class SimConfig:
     initial_joint_deg: tuple[float, float]  # joint angles at power-up (simulator.initial_alpha_deg / initial_beta_deg)
     z_timeout_factor: float  # per-move Z timeout = factor x full travel (electrical.z_axis.timeout_factor)
     z_reverse_settle_s: float  # a Z command against the running move brakes Z and waits this long (electrical.z_axis.reverse_settle_ms)
+    home_timeout_factor: float  # the Z part of HOME times out after this factor x full travel (electrical.z_axis.home_timeout_factor)
     pulses_per_rev: float  # 200 * f * i (drive section)
     joint_limits_deg: Optional[JointLimits]  # None: no joint limit is modelled (motion.joint_limits)
     max_speed_deg_s: Optional[float]  # F above it is error:2; None: no ceiling is modelled (motion.max_speed_deg_s)
@@ -112,6 +113,8 @@ class SimConfig:
             raise ValueError("z_reverse_settle_s must be >= 0")
         if self.z_timeout_factor < 1.0:
             raise ValueError("z_timeout_factor must be >= 1 (the full travel has to fit)")
+        if self.home_timeout_factor < 1.0:
+            raise ValueError("home_timeout_factor must be >= 1 (the full travel has to fit)")
         if self.initial_z not in (ZState.TOP, ZState.BOTTOM):
             raise ValueError("initial_z must be TOP or BOTTOM")
         if not self.firmware_version or any(ch.isspace() for ch in self.firmware_version):
@@ -167,6 +170,7 @@ class SimConfig:
             initial_joint_deg=pick("initial_joint_deg", joints, None, "simulator.initial_alpha_deg and initial_beta_deg"),
             z_timeout_factor=cfg.electrical.z_axis.timeout_factor,
             z_reverse_settle_s=to_seconds(cfg.electrical.z_axis.reverse_settle_ms),
+            home_timeout_factor=cfg.electrical.z_axis.home_timeout_factor,
             pulses_per_rev=cfg.drive.pulses_per_rev,
             joint_limits_deg=(
                 ((limits.alpha_min_deg, limits.alpha_max_deg), (limits.beta_min_deg, limits.beta_max_deg))
@@ -190,6 +194,11 @@ class SimConfig:
     @property
     def z_timeout_s(self) -> float:
         return self.z_timeout_factor * self.z_travel_s
+
+    @property
+    def home_timeout_s(self) -> float:
+        """The timeout of the Z part of HOME (it runs slowly, so it gets more time than a ZUP)."""
+        return self.home_timeout_factor * self.z_travel_s
 
 
 @dataclass(frozen=True)
@@ -568,7 +577,7 @@ class Esp32Simulator:
     def _gate_not_homed(self, command: Command, now: float) -> bool:
         if command.name == _MOVE:
             homing_missing = not self.homed and not self.config.bench_move_without_homing  # BENCH ONLY skips this part
-            return homing_missing or self._z_state(now) is not ZState.TOP or self._z_move is not None
+            return homing_missing or self._z_state(now) is not ZState.TOP or self._z_move is not None or self._home_job is not None
         if command.name == _HOME:
             want_z, want_joints = self._wants(command)
             if want_joints and not want_z and self._z_state(now) is not ZState.TOP:
@@ -659,19 +668,32 @@ class Esp32Simulator:
     def _start_z(self, kind: str, target: float, now: float) -> None:
         if self.joints_moving:
             self.violations.append(f"{kind} while the joints are moving")
+        self._ok()
+        self._begin_z_move(kind, target, now, self.config.z_timeout_s)
+        self._home_job = None  # every ZUP / ZDOWN replaces the Z part of a HOME too: that HOME never completes (firmware: abort_home())
+        self._tick(now)
+
+    def _begin_z_move(self, kind: str, target: float, now: float, timeout_s: float) -> None:
+        """The one place that starts a Z move (ZUP, ZDOWN, the Z part of HOME), and so the one place of the Z reversal rule.
+
+        * A move that runs (or waits to start) in the SAME direction is not restarted: no new ramp, no new timeout, the motor is not
+          touched. It is the latest command's from now on: its ``kind`` (whose done it is) and the timeout allowance of that kind
+          are adopted, counted from the moment the motor was driven.
+        * AGAINST a running move: Z is braked where it is and the motor is driven the other way only after ``z_reverse_settle_s``.
+          A command that arrives during that wait changes the target, never the wait. The timeout counts from the moment the motor
+          is driven, and the replaced move never sends its done.
+        * Nothing running (or Z already where the command goes): the motor starts at once.
+        """
         running = self._z_move
         if running is not None and running.target == target:
-            self._ok()  # the move that runs (or waits to start) already goes this way: no new ramp, no new timeout, one done
+            running.kind = kind
+            running.deadline = running.started + timeout_s
             return
         started = now
         if running is not None and self.config.z_reverse_settle_s > 0 and self._z_pos_differs(now, target):
-            # Against the running move: brake Z where it is and drive the other way only after the settling time. A command
-            # that arrives during that wait changes the target, never the wait.
             started = running.started if running.started > now else now + self.config.z_reverse_settle_s
         self._freeze_z(now)  # the new command replaces the running one (this also drops a homing job)
-        self._ok()
-        self._z_move = _ZMove(kind, target, started, started + self.config.z_timeout_s)
-        self._tick(now)
+        self._z_move = _ZMove(kind, target, started, started + timeout_s)
 
     def _z_pos_differs(self, now: float, target: float) -> bool:
         """True when Z is not already at ``target``: only then is there a motor to wait for."""
@@ -687,13 +709,13 @@ class Esp32Simulator:
         want_z, want_joints = self._wants(command)  # the gates have run: drivers (6) and not-homed (4) are fine
         self._ok()
         self._clear_motion(now)
-        self._freeze_z(now)  # a Z move already running is replaced (this also drops an older homing job)
-        self._home_job = _HomeJob(joints=want_joints)
         if want_z:
             self._homed_z = False
-            self._z_move = _ZMove(_HOME, _Z_TOP, now, now + self.config.z_timeout_s)
+            self._begin_z_move(_HOME, _Z_TOP, now, self.config.home_timeout_s)  # replaces a Z move that runs (and an older HOME)
+            self._home_job = _HomeJob(joints=want_joints)
         else:  # joints only: Z is already at TOP, so the joint phase starts now
-            self._home_job.joints_end = now + self.config.home_joints_s
+            self._freeze_z(now)  # (an older HOME is replaced)
+            self._home_job = _HomeJob(joints=want_joints, joints_end=now + self.config.home_joints_s)
         if want_joints:
             self._homed_joints = False
         self._tick(now)
@@ -799,6 +821,12 @@ class Esp32Simulator:
             return
         self._homed_joints = True
         self._home_job = None
+        # The step origin comes from the AS5600 angles (SPEC 10.2): what the sensors measure becomes what the steps stand for, so the
+        # lost steps of a STEP_LOSS are gone and NA / NB are absolute from now on. No joint moves.
+        off_a, off_b = self._sensor_offset
+        self._joints = (self._joints[0] + off_a, self._joints[1] + off_b)
+        self._sensor_offset = (0.0, 0.0)
+        self._joint_home = (0.0, 0.0)
         self._send(encode_done())
 
     def _tick_motion(self, now: float) -> None:
