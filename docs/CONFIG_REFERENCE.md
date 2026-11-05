@@ -13,7 +13,7 @@ written next to it in the file.
 - Per-machine values (Stockfish path, serial port) are overridden in `config/local.yaml` (git-ignored); the
   `STOCKFISH_PATH` environment variable comes first. Neither is shown here.
 
-173 values, 63 of them assumed.
+176 values, 66 of them assumed.
 
 ## geometry
 
@@ -112,6 +112,9 @@ written next to it in the file.
 | `electrical.z_axis.duty_ramp_ms` | `500` | ms | yes | `kZDutyRampMs` | time the duty takes to ramp from duty_start_percent to duty_peak_percent |
 | `electrical.z_axis.duty_eased_percent` | `40` | % | yes | `kZDutyEasedPercent` | Z motor duty near the end of the travel (eased, so the carriage meets the limit switch gently), in percent |
 | `electrical.z_axis.ease_after_travel_percent` | `80` | % | yes | `kZEaseAfterTravelPercent` | the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent |
+| `electrical.z_axis.reversal_settle_ms` | `200` | ms | yes | `kZReversalSettleMs` | REVERSAL RULE (ZUP, ZDOWN and the Z part of HOME): a Z command that replaces a running move in the OPPOSITE direction first brakes the motor (ENA fully on, IN1 equal IN2) and waits this long before it drives the other way, so the L298 never reverses a spinning motor at once; the move's timeout still counts from the command. Same direction or a motor at rest: no wait |
+| `electrical.z_axis.home_duty_percent` | `35` | % | yes | `kZHomeDutyPercent` | Z motor duty while HOME raises Z to the top switch ("raise slowly"), in percent of full PWM: constant, no ramp, no easing |
+| `electrical.z_axis.home_timeout_factor` | `3.0` |  | yes | `kZHomeTimeoutFactor` | HOME's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT |
 | `electrical.z_axis.motor_pins_boot_level` | `LOW` |  |  | `kZMotorPinsBootLevel` | level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW |
 | `electrical.servo.model` | `SG90` |  |  |  | gripper servo model |
 | `electrical.servo.pwm_frequency_hz` | `50` | Hz |  | `kServoPwmHz` | servo PWM frequency |
@@ -163,7 +166,7 @@ written next to it in the file.
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `firmware.version` | `4b3-s4` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
+| `firmware.version` | `4b-s5` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
 
 ## commander
 
@@ -307,8 +310,11 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `electrical.z_axis.duty_start_percent`
 - `electrical.z_axis.ease_after_travel_percent`
 - `electrical.z_axis.full_travel_ms`
+- `electrical.z_axis.home_duty_percent`
+- `electrical.z_axis.home_timeout_factor`
 - `electrical.z_axis.ledc_channel`
 - `electrical.z_axis.pwm_resolution_bits`
+- `electrical.z_axis.reversal_settle_ms`
 - `grasp.close_deg.B`
 - `grasp.close_deg.K`
 - `grasp.close_deg.N`

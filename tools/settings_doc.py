@@ -70,6 +70,7 @@ DIMENSIONLESS: frozenset[str] = frozenset(
         "electrical.as5600.joint2_beta_k",
         "electrical.as5600.average_samples",
         "electrical.z_axis.timeout_factor",
+        "electrical.z_axis.home_timeout_factor",
         "electrical.z_axis.ledc_channel",
         "electrical.servo.ledc_channel",
         "serial.baud",

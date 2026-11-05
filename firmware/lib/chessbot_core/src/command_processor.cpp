@@ -22,7 +22,10 @@ CommandProcessor::CommandProcessor(ResponseSink* sink, HardwareOps* hardware, co
       accel_deg_s2_(motion.max_accel_deg_s2),
       commanded_deg_{0, 0},
       move_running_(false),
-      waits_pending_(0) {}
+      waits_pending_(0),
+      home_phase_(HomePhase::kNone),
+      home_wants_joints_(false),
+      home_rest_scan_(0) {}
 
 void CommandProcessor::send_line(bool formatted, const char* line) {
   if (formatted) {
@@ -122,8 +125,9 @@ void CommandProcessor::handle_line(const char* line, uint32_t now_ms) {
     case Cmd::kZSTOP:
       do_zstop();
       return;
-    // Not implemented yet: parsed above, answered error:1 until its stage (HOME).
     case Cmd::kHOME:
+      do_home(command, now_ms);
+      return;
     case Cmd::kCount:
       send_error(ErrorCode::kUNRECOGNIZED);
       return;
@@ -148,6 +152,8 @@ bool CommandProcessor::in_range(const Command& command) {
     fine = motion_.accel_allowed(command.value("S"));
   } else if (command.id == Cmd::kGRIP) {
     fine = servo_.angle_allowed(command.value("S"));
+  } else if (command.id == Cmd::kHOME) {
+    fine = !homing_moves_z(command) || z_axis_.config().configured();  // the Z timeout cannot be computed without the travel time
   }
   if (!fine) {
     send_error(ErrorCode::kBAD_PARAMETER);
@@ -155,22 +161,36 @@ bool CommandProcessor::in_range(const Command& command) {
   return fine;
 }
 
+// Which parts a HOME has. No flag means both; Z alone needs no joint driver and no sensor; AB alone needs Z at TOP.
+bool CommandProcessor::homing_moves_z(const Command& command) { return command.has("Z") || !command.has("AB"); }
+bool CommandProcessor::homing_moves_joints(const Command& command) { return command.has("AB") || !command.has("Z"); }
+
 // Checks 4 to 6 of the order in command_processor.h, in that order. Only MOVE and HOME have gates; every other
-// command passes. HOME that moves only Z (HOME Z, without AB) needs no joint driver and is not gated.
+// command passes. HOME that moves only Z (HOME Z, without AB) needs no joint driver, no sensor and is not gated.
 bool CommandProcessor::passes_gates(const Command& command) {
-  const bool moves_joints = command.id == Cmd::kMOVE || (command.id == Cmd::kHOME && (command.has("AB") || !command.has("Z")));
+  const bool moves_joints = command.id == Cmd::kMOVE || (command.id == Cmd::kHOME && homing_moves_joints(command));
   if (moves_joints && !state_.drivers_enabled()) {
     send_error(ErrorCode::kDRIVERS_DISABLED);
     return false;
   }
   if (command.id == Cmd::kMOVE) {
-    // Check 4: not homed (the bench setting skips this part only), or Z not at TOP (the joints must not move with Z down).
-    if ((!state_.homed() && !motion_.bench_move_without_homing) || z_axis_.state() != protocol::ZState::kTOP) {
+    // Check 5: not homed (the bench setting skips this part only), a HOME still running, or Z not at TOP (the joints must not move
+    // with Z down).
+    if ((!state_.homed() && !motion_.bench_move_without_homing) || home_phase_ != HomePhase::kNone ||
+        z_axis_.state() != protocol::ZState::kTOP) {
       send_error(ErrorCode::kNOT_HOMED);
       return false;
     }
     if (queue_.full()) {
       send_error(ErrorCode::kQUEUE_FULL);
+      return false;
+    }
+  }
+  if (command.id == Cmd::kHOME && homing_moves_joints(command)) {
+    // Check 5: HOME AB needs Z at TOP (a HOME with Z takes Z there itself), and any HOME that moves the joints needs the sensor
+    // angles for its step origin: a disabled or faulty sensor system cannot give them.
+    if ((!homing_moves_z(command) && z_axis_.state() != protocol::ZState::kTOP) || !sensors_.usable()) {
+      send_error(ErrorCode::kNOT_HOMED);
       return false;
     }
   }
@@ -298,6 +318,11 @@ void CommandProcessor::do_enable(bool enable) {
   if (!enable) {
     hardware_->stop_joint_pulses();
     clear_motion_queue();
+    if (home_phase_ != HomePhase::kNone && home_wants_joints_) {  // a homing that still needs the joints cannot complete without the drivers
+      z_axis_.stop();  // aborted as a ZSTOP aborts a homing: Z stops, the joint part never runs, no done
+      apply_z_drive();
+      abort_home();
+    }
   }
   hardware_->set_drivers_enabled(enable);
   state_.set_drivers_enabled(enable);
@@ -312,6 +337,7 @@ void CommandProcessor::do_estop() {
   z_axis_.stop();
   apply_z_drive();
   clear_motion_queue();
+  abort_home();
   state_.enter_estop();
   send_alarm(AlarmCode::kESTOP);
 }
@@ -321,21 +347,20 @@ void CommandProcessor::do_reset(uint32_t now_ms) {
   z_axis_.reset();                 // Z is braked too, and a latched LIMIT_Z is acknowledged
   apply_z_drive();
   clear_motion_queue();
+  abort_home();
   state_.reset();
   sensors_.restart(now_ms);  // a latched SENSOR_FAULT is acknowledged too; a fault that is still there comes back by itself
   send_ok();
 }
 
+// SPEC 10.2, "Heartbeat": a CONTROLLED stop (both joints decelerate, Z is braked, the queue is cleared), the drivers stay enabled
+// (releasing the motors can collapse the arm and drop Z), HB_TIMEOUT is latched so homing is mandatory, and the PC is told once. The
+// watchdog is disarmed by the expiry, so a silent PC is reported once; its next PING arms it again.
 void CommandProcessor::tick(uint32_t now_ms) {
   if (!watchdog_.poll(now_ms)) {
     return;
   }
-  hardware_->halt_motion_outputs();  // the drivers stay enabled
-  z_axis_.stop();
-  apply_z_drive();
-  clear_motion_queue();
-  state_.enter_heartbeat_timeout();
-  send_alarm(AlarmCode::kHB_TIMEOUT);
+  controlled_stop_for(AlarmCode::kHB_TIMEOUT);
 }
 
 // ZUP / ZDOWN: ok, then done when the limit switch has been reached (at once when Z is already there). A Z move that is
@@ -347,6 +372,7 @@ void CommandProcessor::do_z_move(bool toward_top, uint32_t now_ms) {
     send_error(ErrorCode::kBAD_PARAMETER);
     return;
   }
+  abort_home();  // this command replaces the Z move of a HOME too: that HOME never completes
   apply_z_drive();
   send_ok();
   if (result == ZAxis::StartResult::kAlreadyThere) {
@@ -354,12 +380,88 @@ void CommandProcessor::do_z_move(bool toward_top, uint32_t now_ms) {
   }
 }
 
-// ZSTOP: stop and brake Z at once; the done of a ZUP / ZDOWN that was running is cancelled. A HOME that is waiting for
-// Z (stage 4b-3) will be aborted here too.
+// ZSTOP: stop and brake Z at once; the done of a ZUP / ZDOWN that was running is cancelled, and a HOME in progress is aborted
+// (its Z part never finishes, its joint part never runs): no done.
 void CommandProcessor::do_zstop() {
   z_axis_.stop();
+  abort_home();
   apply_z_drive();
   send_ok();
+}
+
+// HOME (SPEC 10.2). The gates have run: drivers (check 4), Z at TOP for AB, usable sensors for the joints (check 5). In order: ok; a
+// new HOME clears the queue (SPEC 5.1) and stops the joints with their ramp; the Z part replaces any Z move (the reversal rule
+// applies to it like to ZUP / ZDOWN) and raises Z at the homing duty; the joint part follows when Z is at TOP. HOME never enables the
+// drivers.
+void CommandProcessor::do_home(const Command& command, uint32_t now_ms) {
+  const bool want_z = homing_moves_z(command);
+  const bool want_joints = homing_moves_joints(command);
+  send_ok();
+  abort_home();                     // a HOME that was running is replaced
+  hardware_->decelerate_joints();
+  clear_motion_queue();
+  home_wants_joints_ = want_joints;
+  if (want_joints) {
+    state_.set_homed_joints(false);
+  }
+  if (!want_z) {  // joints only: Z is already at TOP (checked by the gate)
+    home_phase_ = HomePhase::kJointsRest;
+    step_home();
+    return;
+  }
+  state_.set_homed_z(false);
+  home_phase_ = HomePhase::kZ;
+  const ZAxis::StartResult result = z_axis_.start(true, now_ms, ZMoveKind::kHoming);
+  apply_z_drive();  // brakes a Z move that was running and is already at the top, or drives the raise (or the reversal brake)
+  if (result == ZAxis::StartResult::kAlreadyThere) {
+    complete_home_z_phase(now_ms);
+  }
+}
+
+void CommandProcessor::abort_home() { home_phase_ = HomePhase::kNone; }
+
+// Z is at TOP (the limit switch, debounced): Z is homed. A HOME of Z alone is finished; with the joints it goes on.
+void CommandProcessor::complete_home_z_phase(uint32_t now_ms) {
+  (void)now_ms;
+  state_.set_homed_z(true);
+  if (!home_wants_joints_) {
+    home_phase_ = HomePhase::kNone;
+    send_done();
+    return;
+  }
+  home_phase_ = HomePhase::kJointsRest;
+  step_home();
+}
+
+// The joint part of HOME, no joint motion at all: wait until both joints are at rest, then until the sensors have published a reading
+// whose every scan was taken after that, then make the step counter of each joint the number of steps of the measured angle. Called
+// from poll_sensors(), so it runs with the scanner; a sensor fault aborts it first (controlled_stop_for).
+void CommandProcessor::step_home() {
+  if (home_phase_ == HomePhase::kJointsRest) {
+    if (hardware_->joints_running()) {
+      return;
+    }
+    home_rest_scan_ = sensors_.completed_scans();
+    home_phase_ = HomePhase::kJointsRead;
+  }
+  if (home_phase_ != HomePhase::kJointsRead) {
+    return;
+  }
+  // A reading made entirely after the rest: a block of average_samples scans, and one scan more because the scan that was in
+  // progress at the moment of rest started before it. A signed difference: the reading may be OLDER than the rest (a negative
+  // number), which must never count as enough scans.
+  const int32_t scans_since_rest = static_cast<int32_t>(sensors_.reading_scan() - home_rest_scan_);
+  if (!sensors_.has_reading() || scans_since_rest <= static_cast<int32_t>(sensors_.average_samples())) {
+    return;
+  }
+  for (uint8_t joint = 0; joint < kJointCount; ++joint) {
+    const double angle = sensors_.angle_deg(joint);
+    hardware_->set_joint_origin(joint, angle_to_steps(motion_, angle));
+    commanded_deg_[joint] = angle;
+  }
+  state_.set_homed_joints(true);
+  home_phase_ = HomePhase::kNone;
+  send_done();
 }
 
 // GRIP: ok at once (the servo gives no feedback; the PC waits the settle time, commander.grip_settle_ms). Allowed in
@@ -385,6 +487,7 @@ void CommandProcessor::emergency_stop_for(AlarmCode alarm) {
   z_axis_.stop();
   apply_z_drive();
   clear_motion_queue();
+  abort_home();
   state_.trip(alarm);
   send_alarm(alarm);
 }
@@ -394,6 +497,7 @@ void CommandProcessor::controlled_stop_for(AlarmCode alarm) {
   z_axis_.stop();
   apply_z_drive();
   clear_motion_queue();
+  abort_home();
   state_.raise_alarm(alarm);
   send_alarm(alarm);
 }
@@ -402,6 +506,9 @@ void CommandProcessor::poll_sensors(uint32_t now_ms) {
   sensors_.step(now_ms);
   if (sensors_.fault() != SensorFault::kNone && !state_.alarm_latched(AlarmCode::kSENSOR_FAULT)) {
     controlled_stop_for(AlarmCode::kSENSOR_FAULT);
+  }
+  if (home_phase_ == HomePhase::kJointsRest || home_phase_ == HomePhase::kJointsRead) {
+    step_home();
   }
 }
 
@@ -412,9 +519,14 @@ void CommandProcessor::poll_z(uint32_t now_ms) {
     case ZEvent::kNone:
       return;
     case ZEvent::kDone:
+      if (home_phase_ == HomePhase::kZ) {  // the Z part of a HOME: not an answer of its own, the HOME goes on
+        complete_home_z_phase(now_ms);
+        return;
+      }
       send_done();
       return;
-    case ZEvent::kTimeout:  // Z is braked; homing is mandatory (SPEC 5.3)
+    case ZEvent::kTimeout:  // Z is braked; homing is mandatory (SPEC 5.3), and a HOME that was waiting for Z is over
+      abort_home();
       state_.raise_alarm(AlarmCode::kZ_TIMEOUT);
       send_alarm(AlarmCode::kZ_TIMEOUT);
       return;

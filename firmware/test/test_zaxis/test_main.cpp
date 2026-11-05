@@ -31,6 +31,9 @@ ZConfig test_config() {
   config.duty_ramp_ms = 500;
   config.duty_eased_percent = 40;
   config.ease_after_travel_percent = 80;
+  config.reversal_settle_ms = 200;  // brake this long before reversing a running move
+  config.home_duty_percent = 30;    // HOME raises Z at this constant duty
+  config.home_timeout_factor = 3.0f;  // HOME's Z phase: 15000 ms
   return config;
 }
 
@@ -362,18 +365,105 @@ void test_zstop_brakes_and_cancels_the_done() {
   TEST_ASSERT_EQUAL(0, rig.timeout);
 }
 
-void test_a_new_move_replaces_the_running_one_and_restarts_the_ramp_and_the_timeout() {
+void test_a_new_move_in_the_opposite_direction_brakes_for_the_settle_time_then_restarts_the_ramp_and_keeps_the_command_time() {
   Rig rig;
   rig.mid();
   rig.z.start(true, rig.now);
   rig.run(7000);
-  rig.z.start(false, rig.now);  // reversed
-  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
-  TEST_ASSERT_EQUAL_UINT8(40, rig.z.duty_percent());
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+  rig.z.start(false, rig.now);  // reversed: the reversal rule
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_TRUE(rig.z.settling() && rig.z.moving());
+  TEST_ASSERT_EQUAL_UINT8(100, rig.z.duty_percent());
+  rig.run(199);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(1);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));  // 200 ms later
+  TEST_ASSERT_TRUE(!rig.z.settling());
+  TEST_ASSERT_EQUAL_UINT8(40, rig.z.duty_percent());  // the ramp starts from its beginning
   rig.run(1000);
   TEST_ASSERT_EQUAL(0, rig.timeout);  // 7000 ms of the first move do not count against the second
-  rig.run(6600);
-  TEST_ASSERT_EQUAL(1, rig.timeout);
+  rig.run(6300);
+  TEST_ASSERT_EQUAL(1, rig.timeout);  // 7500 ms after the COMMAND (the settle time is part of it)
+}
+
+void test_a_move_started_while_the_motor_is_at_rest_does_not_wait() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.z.stop();  // at rest, braked
+  rig.z.start(false, rig.now);  // the opposite direction, but nothing is spinning
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_TRUE(!rig.z.settling());
+}
+
+void test_a_reversal_with_a_zero_settle_time_does_not_wait() {
+  ZConfig config = test_config();
+  config.reversal_settle_ms = 0;
+  Rig rig(config);
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(100);
+  rig.z.start(false, rig.now);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kLower), static_cast<int>(rig.z.drive()));
+}
+
+void test_the_top_switch_never_counts_as_a_release_during_the_reversal_of_a_raise_into_a_lower() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now);
+  rig.run(100);
+  rig.top = true;  // the carriage reaches the top switch, then ZDOWN comes before the debounced done
+  rig.run(3);
+  rig.z.start(false, rig.now);
+  rig.run(150);
+  TEST_ASSERT_EQUAL(0, rig.limit_z);
+  rig.top = false;  // it leaves the top switch once the lowering has really started
+  rig.run(100);
+  TEST_ASSERT_EQUAL(0, rig.limit_z);
+}
+
+// ---- the homing move (the Z part of HOME) ---------------------------------------------------------------------------
+
+void test_a_homing_move_raises_at_the_constant_slow_duty_without_ramp_or_easing() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_TRUE(rig.z.homing_move());
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());
+  rig.run(600);
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());  // no ramp
+  rig.run(4000);
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());  // no easing near the end of the travel
+  rig.top = true;
+  rig.run(20);
+  TEST_ASSERT_EQUAL(1, rig.done);
+}
+
+void test_a_homing_move_has_its_own_longer_timeout() {
+  Rig rig;
+  rig.mid();
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  rig.run(7500);
+  TEST_ASSERT_EQUAL(0, rig.timeout);  // a ZUP would have timed out here
+  rig.run(7500);
+  TEST_ASSERT_EQUAL(1, rig.timeout);  // 3.0 x 5000 ms
+  TEST_ASSERT_TRUE(!rig.z.homing_move());
+}
+
+void test_a_homing_move_replacing_a_lowering_move_obeys_the_reversal_rule() {
+  Rig rig;
+  rig.top = true;
+  rig.run(20);
+  rig.z.start(false, rig.now);
+  rig.top = false;
+  rig.run(500);
+  rig.z.start(true, rig.now, chessbot::ZMoveKind::kHoming);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kBrake), static_cast<int>(rig.z.drive()));
+  rig.run(200);
+  TEST_ASSERT_EQUAL(static_cast<int>(ZDrive::kRaise), static_cast<int>(rig.z.drive()));
+  TEST_ASSERT_EQUAL_UINT8(30, rig.z.duty_percent());
 }
 
 // ---- LIMIT_Z ------------------------------------------------------------------------------------------------------
@@ -544,7 +634,13 @@ int main(int, char**) {
   RUN_TEST(test_the_timeout_starts_at_the_command_not_at_boot);
   RUN_TEST(test_a_glitch_that_stops_the_motor_but_is_not_confirmed_ends_in_the_timeout_alarm);
   RUN_TEST(test_zstop_brakes_and_cancels_the_done);
-  RUN_TEST(test_a_new_move_replaces_the_running_one_and_restarts_the_ramp_and_the_timeout);
+  RUN_TEST(test_a_new_move_in_the_opposite_direction_brakes_for_the_settle_time_then_restarts_the_ramp_and_keeps_the_command_time);
+  RUN_TEST(test_a_move_started_while_the_motor_is_at_rest_does_not_wait);
+  RUN_TEST(test_a_reversal_with_a_zero_settle_time_does_not_wait);
+  RUN_TEST(test_the_top_switch_never_counts_as_a_release_during_the_reversal_of_a_raise_into_a_lower);
+  RUN_TEST(test_a_homing_move_raises_at_the_constant_slow_duty_without_ramp_or_easing);
+  RUN_TEST(test_a_homing_move_has_its_own_longer_timeout);
+  RUN_TEST(test_a_homing_move_replacing_a_lowering_move_obeys_the_reversal_rule);
   RUN_TEST(test_both_switches_actuated_is_limit_z_once_and_brakes);
   RUN_TEST(test_both_switches_again_after_a_reset_is_a_new_limit_z);
   RUN_TEST(test_the_releases_after_a_limit_z_are_not_new_alarms_until_reset);

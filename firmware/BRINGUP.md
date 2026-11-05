@@ -3,8 +3,9 @@
 Stage 4a is the serial skeleton: `INFO`, `PING`, `ENABLE`, `DISABLE`, `ESTOP`, `RESET`. Sections 1 to 7 are the stage 4a
 checks (they still hold; the `MOVE` lines in them use values inside the limits). Stage 4b-1 S1 adds joint motion
 (`MOVE`, `ACCEL`, `WAIT`, `POS`): section 8; S2 adds the Z axis (`ZUP`, `ZDOWN`, `ZSTOP`): section 9; S3 adds the gripper
-(`GRIP`): section 10; S4 adds the sensors (ADS1115, `SENSOR_FAULT`, the measured `SA` and `SB` of `POS`): section 11. `HOME` is
-still a stub: it is understood, passes the gates of SPEC 5.2 (`error:5`, `error:6`) and answers `error:1`.
+(`GRIP`): section 10; S4 adds the sensors (ADS1115, `SENSOR_FAULT`, the measured `SA` and `SB` of `POS`): section 11; S5 adds `HOME`,
+the heartbeat watchdog and the rest of the safety rules: section 12. In sections 1 to 11 the rows that call `HOME` a stub or say
+that the heartbeat is not enforced describe the stage they were written for: they are superseded by section 12.
 
 `INFO` prints the version of the **last** stage in the firmware (`firmware.version` in `config/settings.yaml`). Each stage
 section was written for the version it names; the rows of sections 8 and 9 that say `4b1-s2` still hold, only the version
@@ -95,17 +96,17 @@ Type each line, press Enter. Replies are exact.
 | `RESET` | `ok` | ESTOP cleared; the drivers stay as they were (still disabled after the `DISABLE` above) |
 | `ENABLE` after `RESET` | `ok` | D13 and D26 back to 3.3 V |
 | `MOVE A=90 B=45 F=20` (drivers enabled, no ESTOP) | `error:4` | not homed; the arm cannot be homed in 4a, so this is the only answer a `MOVE` can get here (never `error:1`) |
-| `HOME`, `HOME Z`, `HOME AB` (drivers enabled) | `error:1` | stub: the line passed every gate and nothing runs |
+| `HOME`, `HOME Z`, `HOME AB` (drivers enabled) | `error:1` in 4a (a stub: the line passed every gate and nothing ran); from S5 `ok`, then `done`: section 12 | |
 | `DISABLE`, then `MOVE A=90 B=45 F=20` | `ok`, then `error:6` | D13 and D26 at 0 V and they stay there: a refusal never touches a pin. `error:6` (drivers disabled) comes **before** `error:4` |
 | (drivers disabled) `HOME`, `HOME AB`, `HOME Z AB` | `error:6` each | a `HOME` that moves the joints needs the drivers. `HOME` never enables them, so D13 and D26 stay at 0 V |
-| (drivers disabled) `HOME Z` | `error:1` | **not** `error:6`: a Z-only `HOME` needs no joint driver (it is the stub in 4a) |
+| (drivers disabled) `HOME Z` | **not** `error:6` (`error:1` in 4a, `ok` from S5) | a Z-only `HOME` needs no joint driver |
 | (drivers disabled) `MOVE A=1`, `FOO` | `error:2`, `error:1` | parse errors come before `error:6` |
 | `ESTOP`, then `MOVE A=90 B=45 F=20`, `HOME`, `HOME Z` (drivers disabled or not) | `!alarm:ESTOP`, then `error:5` each | `error:5` comes before `error:6`; send `RESET` and `ENABLE` afterwards |
 | `FOO` | `error:1` | unknown command |
 | `ping` | `error:1` | names are case sensitive |
 | `PING x` | `error:2` | unknown parameter |
 | `GRIP S=181` | `error:2` | parameter out of range |
-| `GRIP S=90` (not in an ESTOP) | `ok` | implemented from S3, section 10 (before S3 it was an `error:1` stub). `HOME` is the only stub left (rows above); `MOVE`, `ACCEL`, `WAIT`, `POS` exist from S1, section 8, and `ZUP`, `ZDOWN`, `ZSTOP` from S2, section 9. In an ESTOP `ZUP`, `ZDOWN` and `GRIP` answer `error:5`, `ZSTOP` answers `ok` |
+| `GRIP S=90` (not in an ESTOP) | `ok` | implemented from S3, section 10 (before S3 it was an `error:1` stub). `HOME` was the last stub, implemented from S5, section 12; `MOVE`, `ACCEL`, `WAIT`, `POS` exist from S1, section 8, and `ZUP`, `ZDOWN`, `ZSTOP` from S2, section 9. In an ESTOP `ZUP`, `ZDOWN` and `GRIP` answer `error:5`, `ZSTOP` answers `ok` |
 | an empty line | no reply | |
 
 If every row matches, stage 4a is done. If a row does not, paste the lines you typed and the lines you got.
@@ -143,7 +144,7 @@ The core already implements these rules and the host tests prove them, but nothi
 
 ## 6. Not in this stage
 
-* The heartbeat is **not enforced**: no `!alarm:HB_TIMEOUT` is ever sent in 4a. `PING` only arms the
+* In 4a the heartbeat is **not enforced** (it is from S5, section 12): no `!alarm:HB_TIMEOUT` is ever sent in 4a. `PING` only arms the
   watchdog inside the core (unit tested). The stage that tests the heartbeat adds one call in `loop()`.
 * Z, joint pulses, limit switches, servo and sensors are untouched. D4, D18 and D19 are held LOW, so Z cannot
   move; PUL and DIR pins are not driven.
@@ -353,3 +354,59 @@ read `r` from `SA`/`SB` with `k = 1`, `b = 0` (so `SA = r * 360`), solve `k` and
 What to report: the lines you typed and the lines you got, `SA` and `SB` at two known angles of each joint, how steady they are while
 the arm is still, whether turning the joint upward made the reading rise or fall, how long after unplugging SDA the alarm came, and
 whether anything moved when the alarm came.
+
+## 12. Stage 4b-4, S5: HOME, the heartbeat and the safety rules
+
+New in this step: `HOME` really runs, the heartbeat watchdog is enforced, and the reversal rule of the Z motor exists. `INFO` says
+`FW=4b-s5`. Everything of S1 to S4 still holds. **Not in S5:** nothing is left of the firmware stages; what remains is measuring and
+replacing the assumed values on the real arm (`firmware/BENCH_CHECKLIST.md`).
+
+**HOME, in order.** (1) The Z part: Z is raised **slowly** (constant duty `electrical.z_axis.home_duty_percent`, 35 %, no ramp) until the top
+switch is debounced as pressed. If Z already rests on the top switch this part is over at once. It gives up after
+`home_timeout_factor` (3.0) times `full_travel_ms` with `!alarm:Z_TIMEOUT` (no `done`, not homed). (2) The joint part moves **nothing**: the
+firmware waits until both joints are at rest and a fresh averaged sensor reading exists (about a quarter of a second after the sensors
+were last disturbed), then sets each joint's step counter to the steps of its measured angle. From then on `NA` and `NB` of `POS` are
+absolute and lost steps are forgotten. (3) Only then the homed flag is set and `done` is sent, once. `HOME Z` and `HOME AB` alone never set the
+flag.
+
+**The reversal rule (new in S5, one rule for `ZUP`, `ZDOWN` and the Z part of `HOME`).** If a Z command replaces a **running** Z move in the
+**opposite** direction, the motor is first braked (electric brake) for `reversal_settle_ms` (200 ms) and only then driven the other way, so the
+L298 never gets reversed voltage on a spinning motor. You will see it as a 0.2 s pause. The timeout counts from the command. The same
+direction, or a motor at rest, starts at once.
+
+**Heartbeat.** The first `PING` arms the watchdog; before it nothing is watched (so a bench session without a PC never trips it). When no
+`PING` comes for `timeouts.heartbeat_timeout_ms` (2000 ms) the firmware does a **controlled stop**: both joints decelerate (no abrupt
+stop), Z is braked, the queue and any pending `done` are cancelled, a running `HOME` is aborted, the drivers stay **enabled**, the servo
+stays where it is, and `!alarm:HB_TIMEOUT` is sent **once**. It is **not** an ESTOP flag: commands are still accepted, but the arm is not homed any more,
+so a `MOVE` is `error:4` until the next `HOME`. The next `PING` arms the watchdog again; `RESET` clears the alarm. Every alarm makes homing mandatory.
+
+**Before you start.** Power the drivers; support the arm; the sensors of section 11 must read (`SA`, `SB` not 0), or `HOME` is `error:4`.
+Z must be able to move freely to the top switch. If `full_travel_ms` is still `null`, `HOME` and `HOME Z` are `error:2`: measure it first
+(`BENCH_CHECKLIST.md`).
+
+| Do this | Expected | Also check |
+| --- | --- | --- |
+| `INFO` | `INFO FW=4b-s5 PROTO=1`, `ok` | |
+| `MOVE A=90 B=45 F=20` | `error:4` | not homed |
+| `HOME` with Z down (`ZDOWN` first) | `ok`, then after Z reached the top, about a quarter of a second later, `done` | Z rises slower than a `ZUP`; the joints do not move at all |
+| `POS` | `NA` and `NB` are the steps of `SA` and `SB` (`angle * pulses_per_rev / 360`), `Z=TOP` | |
+| `MOVE A=90 B=45 F=20` | `ok` | now accepted |
+| `MOVE ...` while a `HOME` runs | `error:4` | also with `motion.bench_move_without_homing: true` |
+| `ZDOWN`, wait half the travel, `HOME Z` | `ok`; a short pause (the brake), then Z rises; `done` at the top | the reversal rule; the homed flag stays clear |
+| `HOME`, then `ZSTOP` while Z rises | `ok`, `ok`, no `done` | Z braked, not homed |
+| `HOME`, then `DISABLE` after Z reached the top | no `done`, not homed | the joint part is aborted |
+| block Z so it cannot reach the top, `HOME` | `!alarm:Z_TIMEOUT` after about 15 s (3 x the travel time) | Z braked; `RESET` clears it |
+| `HOME` with the drivers disabled | `error:6` (but `HOME Z` is `ok`) | `HOME` never enables the drivers |
+| `HOME` with SDA of the ADS1115 unplugged (after the alarm) | `error:4` | the sensors are unusable |
+| `PING`, then send nothing for 2 s | `!alarm:HB_TIMEOUT` once | joints slow down and stop, Z braked, the drivers still hold the arm |
+| `MOVE ...` after that | `error:4` | homing is mandatory |
+| `PING` again, `RESET`, `HOME` | `ok`, `ok`, `ok` then `done` | the heartbeat is armed again |
+| `ESTOP` while `HOME` runs | `!alarm:ESTOP`, no `done` | `RESET`, then `HOME` again |
+
+**How to stop safely.** `ESTOP` at any time stops everything (the drivers stay enabled). `ZSTOP` stops Z (and aborts a `HOME`). If Z does not
+stop where it should, cut the 24 V switch. Letting the heartbeat expire (stop sending `PING`) is also a safe stop: the joints
+decelerate, Z brakes, the motors keep holding. To retry after an alarm: `RESET`, `ENABLE` if needed, `HOME`.
+
+What to report: the lines you typed and the lines you got, how long Z needed from the bottom to the top in a `HOME`, whether the arm moved at
+all during the joint part (it must not), `NA`/`NB` against `SA`/`SB` after `HOME`, how long after the last `PING` the alarm came, and
+whether the joints stopped smoothly.

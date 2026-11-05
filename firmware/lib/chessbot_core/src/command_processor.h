@@ -3,27 +3,33 @@
 // tests run it with fakes.
 //
 // Stage 4a implements INFO, PING, ENABLE, DISABLE, ESTOP and RESET. Stage 4b-1 (S1) adds the joint commands MOVE,
-// ACCEL, WAIT and POS, S2 the Z commands ZUP, ZDOWN and ZSTOP, S3 GRIP. HOME is parsed (a malformed one is error:2) and
-// then answered error:1 ("not implemented yet") until its stage; it already passes through the gates below.
+// ACCEL, WAIT and POS, S2 the Z commands ZUP, ZDOWN and ZSTOP, S3 GRIP, S4 the sensors, S5 HOME and the heartbeat.
 //
 // Order of checks for a line (SPEC 5.2, "Order of checks"; CB_CHECK_ORDER in protocol.h; the same order as the
 // PC simulator, desktop_app/hardware/esp32_simulator.py). The first check that fails decides the reply:
 //   0. blank line: no reply                     1. unknown command: error:1
 //   2. bad parameter: error:2 (also: a MOVE outside the joint soft limits or with F above the speed ceiling, an ACCEL
-//      above the acceleration ceiling, a GRIP outside the servo angle range)
+//      above the acceleration ceiling, a GRIP outside the servo angle range, a HOME that needs Z while the travel time
+//      is not measured)
 //   3. in ESTOP and not accepted there: error:5
 //   4. needs the joint drivers and they are disabled: error:6 (MOVE; HOME with no flag or with AB; not HOME Z)
-//   5. needs a homed arm: error:4 (MOVE)        6. the motion queue is full: error:3 (MOVE)
-//   7. the command itself (a stub in 4a: error:1)
-// "Z not at TOP" (MOVE, HOME AB) belongs to check 5 but needs the Z state, which exists from stage 4b-2 (S2). With
-// motion.bench_move_without_homing the homed part of check 5 is skipped for MOVE (BENCH ONLY).
+//   5. needs a homed arm: error:4 (MOVE: not homed, Z not at TOP, or a HOME running; HOME AB: Z not at TOP; HOME that moves
+//      the joints: the sensors are disabled or faulty, it needs their angles)
+//   6. the motion queue is full: error:3 (MOVE)
+//   7. the command itself
+// With motion.bench_move_without_homing the homed part of check 5 is skipped for MOVE (BENCH ONLY).
 // While the ESTOP flag is set only POS, INFO, PING, ZSTOP, ESTOP, RESET and DISABLE are accepted (SPEC 5.1;
 // declared once as CB_ESTOP_ACCEPTED in protocol.h). ENABLE is refused with error:5 until RESET.
 //
 // DISABLE (SPEC 5.1, "DISABLE rules") stops the joint pulses, clears the whole motion queue, drives the ENA pins
-// to the disabled level and clears the homed flags. ESTOP, RESET, a heartbeat timeout (and, from 4b, a new HOME)
+// to the disabled level and clears the homed flags. ESTOP, RESET, a heartbeat timeout and a new HOME
 // clear the queue through the same clear_motion_queue(), which is also where a pending WAIT loses its done
 // (SPEC 5.1, "Cancelled done"): one rule, one place.
+//
+// HOME (SPEC 10.2, "Homing"): ok, then Z up at the slow homing duty until limit #1, then (when the joints are part of it) the
+// step origin of both joints is set from the averaged AS5600 angles once the joints are at rest, with NO joint motion; then
+// the homed flags are set and done is sent. Anything that stops Z or the joints on the way (ZSTOP, a new Z move, DISABLE, ESTOP,
+// RESET, an alarm, the heartbeat) aborts it: no done, homing stays mandatory.
 #ifndef CHESSBOT_COMMAND_PROCESSOR_H
 #define CHESSBOT_COMMAND_PROCESSOR_H
 
@@ -82,6 +88,12 @@ class HardwareOps {
   // Stop both joints with their deceleration ramp (a controlled stop): the pulses end when the motors are at rest. The drivers
   // stay enabled and Z is not touched. Not pure: the default is the abrupt stop of stop_joint_pulses().
   virtual void decelerate_joints() { stop_joint_pulses(); }
+  // The joint ``joint`` is at rest and is at the angle that ``steps`` stand for: set its step counter to that number WITHOUT moving it
+  // (HOME's step origin from the AS5600 angle). Not pure: the fakes of the earlier stages need no counter.
+  virtual void set_joint_origin(uint8_t joint, int32_t steps) {
+    (void)joint;
+    (void)steps;
+  }
   // The I2C bus the ADS1115 is on, or null when the board has none (the host fakes): the sensors are then not read and there is
   // no SENSOR_FAULT. The board returns its Wire bus when electrical.ads1115.enabled is true.
   virtual I2cBus* i2c_bus() { return nullptr; }
@@ -103,8 +115,9 @@ class CommandProcessor {
   // The framer reported an unusable line (too long, not printable ASCII): error:1.
   void handle_bad_frame();
 
-  // Heartbeat watchdog step: on expiry stop motion, keep the drivers enabled, latch HB_TIMEOUT, make
-  // homing mandatory and send !alarm:HB_TIMEOUT. Stage 4a's main loop does NOT call this yet.
+  // Heartbeat watchdog step (the main loop calls it on every pass). PING arms it; a gap longer than the timeout is a CONTROLLED
+  // stop, not an ESTOP: both joints decelerate, Z is braked, the queue is cleared, the drivers stay enabled, HB_TIMEOUT is
+  // latched (homing becomes mandatory) and !alarm:HB_TIMEOUT is sent once. Then it waits for the PC (a PING arms it again).
   void tick(uint32_t now_ms);
 
   // The main loop calls this between lines: a finished MOVE leaves the queue, the next one starts, and the done of a
@@ -119,6 +132,7 @@ class CommandProcessor {
   // The main loop calls this on every pass: one step of the sensor scanner (at most one register access). A SENSOR_FAULT (r out of
   // range, Vdd too low, or the ADS1115 stopped answering) makes the controlled stop: both joints decelerate, Z is braked, the
   // queue is cleared, homing becomes mandatory and !alarm:SENSOR_FAULT is sent once. It is not an ESTOP. RESET starts the scanner again.
+  // It also takes the step of a HOME that is waiting for the joints to come to rest and for a reading taken after that.
   void poll_sensors(uint32_t now_ms);
 
   // Put a MOVE in the motion queue together with the ACCEL that is current now. A full queue answers error:3 and
@@ -142,6 +156,9 @@ class CommandProcessor {
   // The checks 4 to 6 of the order above for a parsed command; true when it may go on to run. Sends the error
   // itself when it refuses.
   bool passes_gates(const Command& command);
+  // The parts of a HOME command: no flag means both.
+  static bool homing_moves_z(const Command& command);
+  static bool homing_moves_joints(const Command& command);
 
   // Check 2 beyond the parser: the joint soft limits, the speed and acceleration ceilings. Sends error:2 and returns
   // false when the command is out of range.
@@ -158,6 +175,11 @@ class CommandProcessor {
   void do_pos();
   void do_z_move(bool toward_top, uint32_t now_ms);
   void do_zstop();
+  void do_home(const Command& command, uint32_t now_ms);
+  // HOME bookkeeping. abort_home() forgets a HOME in progress (no done is ever sent for it).
+  void abort_home();
+  void complete_home_z_phase(uint32_t now_ms);
+  void step_home();
   void do_grip(const Command& command);
   // Give the board the drive and duty the Z logic wants now (only when they changed).
   void apply_z_drive();
@@ -186,6 +208,16 @@ class CommandProcessor {
   double commanded_deg_[kJointCount];        // target angle of the MOVE that started last (0 before the first)
   bool move_running_;                        // the oldest queued MOVE is on the joints
   uint16_t waits_pending_;                   // WAITs that were acknowledged and still owe their done
+
+  enum class HomePhase : uint8_t {
+    kNone,
+    kZ,           // Z is going up at the homing duty (or waiting out the reversal rule)
+    kJointsRest,  // waiting for both joints to come to rest
+    kJointsRead,  // at rest: waiting for a reading made entirely after that
+  };
+  HomePhase home_phase_;
+  bool home_wants_joints_;
+  uint32_t home_rest_scan_;                  // completed_scans() when the joints were at rest
 };
 
 }  // namespace chessbot

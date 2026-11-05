@@ -143,11 +143,12 @@ def test_the_driver_gate_check_passes_the_new_behaviour_and_fails_the_old_one() 
     # HOME with the drivers disabled: new = error:6 on both; old = the firmware stub (error:1) and a simulator ok
     assert wc.check_driver_gate("disabled", "HOME", _gate_steps(prelude, "HOME", ("error:6",), False), _gate_steps(prelude, "HOME", ("error:6",), False)) == []
     assert wc.check_driver_gate("disabled", "HOME", _gate_steps(prelude, "HOME", ("error:1",), False), _gate_steps(prelude, "HOME", ("ok",), False))
-    # HOME Z with the drivers disabled must NOT be refused: stub error:1 and ok are right, error:6 is wrong
-    assert wc.check_driver_gate("disabled", "HOME Z", _gate_steps(prelude, "HOME Z", ("error:1",), False), _gate_steps(prelude, "HOME Z", ("ok", "done"), False)) == []
+    # HOME Z with the drivers disabled must NOT be refused: ok on both sides is right, error:6 is wrong, and so is the old stub
+    assert wc.check_driver_gate("disabled", "HOME Z", _gate_steps(prelude, "HOME Z", ("ok", "done"), False), _gate_steps(prelude, "HOME Z", ("ok", "done"), False)) == []
+    assert wc.check_driver_gate("disabled", "HOME Z", _gate_steps(prelude, "HOME Z", ("error:1",), False), _gate_steps(prelude, "HOME Z", ("ok", "done"), False))  # the S4 stub fails now
     assert wc.check_driver_gate("disabled", "HOME Z", _gate_steps(prelude, "HOME Z", ("error:6",), False), _gate_steps(prelude, "HOME Z", ("ok",), False))
     # HOME that enables the drivers by itself (the drivers flag flips back to True): caught
-    enabled_by_home = _gate_steps(prelude, "HOME Z", ("error:1",), True)
+    enabled_by_home = _gate_steps(prelude, "HOME Z", ("ok",), True)
     assert wc.check_driver_gate("disabled", "HOME Z", enabled_by_home, _gate_steps(prelude, "HOME Z", ("ok",), False))
 
 
@@ -167,6 +168,7 @@ def test_the_cpp_core_the_simulator_and_the_model_agree() -> None:
     assert report.scripts > 11000
     assert report.mismatches == [] and report.gate_problems == [] and report.bench_problems == []
     assert report.bench_scripts == len(wc.bench_scripts(8))
+    assert report.bench_scripts >= 42  # S1..S5
 
 
 # --------------------------------------------------------------------------- #
@@ -238,3 +240,22 @@ def test_the_replay_program_handles_bench_and_finish(tmp_path: Path) -> None:
     assert plain[0][0].replies == ("error:4",)  # without the bench setting a MOVE still needs HOME
     _, bench = wc.run_firmware(binary, [(wc.MOVE_LINE, "WAIT", wc.FINISH)], bench=True)
     assert [s.replies for s in bench[0]] == [("ok",), ("ok",), ("done",)]
+
+
+def test_the_home_scripts_are_typed_out_with_the_homed_flag_and_the_check_notices_a_wrong_flag() -> None:
+    scripts = {name: (name, lines, expected) for name, lines, expected in wc.bench_scripts(8)}
+    assert set(wc.HOMED_AFTER) <= set(scripts)
+    assert len(wc.HOMED_AFTER) >= 10
+    for name, flags in wc.HOMED_AFTER.items():
+        assert len(flags) == len(scripts[name][1]), name
+    name = "HOME: Z first, then the joints from the sensor angles; done once, and the flag is set only then"
+    _, lines, expected = scripts[name]
+
+    def transcript(homed_at_end: bool) -> list:
+        steps = [wc.Step(line, reply, True, False, False) for line, reply in zip(lines, expected)]
+        steps[-1] = wc.Step(steps[-1].line, steps[-1].replies, True, False, homed_at_end)
+        return steps
+
+    assert wc.check_bench(scripts[name], transcript(True), transcript(True)) == []
+    assert wc.check_bench(scripts[name], transcript(False), transcript(False))  # a HOME that never sets the flag (the S4 stub)
+    assert wc.check_bench(scripts[name], transcript(True), transcript(False))  # sides that disagree

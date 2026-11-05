@@ -240,7 +240,7 @@ class BoardHardware : public HardwareOps {
  public:
   void set_drivers_enabled(bool enabled) override { write_drivers_enable(enabled); }
 
-  // ESTOP / heartbeat timeout: stop every motion output, NEVER the TB6600 ENA pins (SPEC 10.2). The joint pulses stop
+  // ESTOP / LIMIT_Z: stop every motion output, NEVER the TB6600 ENA pins (SPEC 10.2). The joint pulses stop
   // at once (forceStop: no deceleration ramp; at the assumed speed ceiling that is a few hundred microsteps per
   // second, far below what the motor can stop from). Z is braked electrically (ENA on, IN1 equal IN2).
   void halt_motion_outputs() override {
@@ -291,6 +291,13 @@ class BoardHardware : public HardwareOps {
       }
     }
   }
+  // HOME's step origin: the joint is at rest at the angle the AS5600 measured, so its step counter becomes the number of steps of
+  // that angle. No pulse is issued. FastAccelStepper::setCurrentPosition() is for a stepper in standstill (the core waits for it).
+  void set_joint_origin(uint8_t joint, int32_t steps) override {
+    if (g_joint[joint] != nullptr) {
+      g_joint[joint]->setCurrentPosition(steps);
+    }
+  }
   chessbot::I2cBus* i2c_bus() override { return chessbot::config::kAds1115Enabled ? &g_wire_bus : nullptr; }
   bool limit_actuated(ZLimit limit) override {
     return limit_pin_actuated(limit == ZLimit::kTop ? chessbot::pins::kLimitTop : chessbot::pins::kLimitBottom);
@@ -334,7 +341,5 @@ void loop() {
   g_processor.poll_sensors(millis());  // one step of the ADS1115 scanner: at most one register access; SENSOR_FAULT stops motion
   g_processor.poll_z(millis());  // the limit switches, the Z ramp and timeout; a Z move's done or alarm
   g_processor.poll_motion();  // a finished MOVE leaves the queue, the next one starts, a WAIT gets its done
-  // The heartbeat watchdog (g_processor.tick(millis())) is still NOT enforced: SPEC 12 puts the heartbeat test after
-  // the motors, and the owner scheduled it for stage 4b-5. The state and the rule are in the core and unit tested.
-  // Until then a MOVE keeps running if the PC goes silent: keep a hand on the power switch (BRINGUP.md says how to stop).
+  g_processor.tick(millis());  // the heartbeat watchdog: PING arms it, a silent PC is a controlled stop (HB_TIMEOUT), drivers stay enabled
 }

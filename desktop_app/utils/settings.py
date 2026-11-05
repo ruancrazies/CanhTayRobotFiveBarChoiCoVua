@@ -412,6 +412,9 @@ class ZAxisConfig:
     duty_ramp_ms: int
     duty_eased_percent: int
     ease_after_travel_percent: int
+    reversal_settle_ms: int
+    home_duty_percent: int
+    home_timeout_factor: float
     motor_pins_boot_level: str
 
     def __post_init__(self) -> None:
@@ -422,6 +425,12 @@ class ZAxisConfig:
             raise ConfigError("electrical.z_axis: duty_start_percent must not exceed duty_peak_percent (the duty ramps UP)")
         _within("electrical.z_axis", "duty_ramp_ms", self.duty_ramp_ms, 0, _UINT16_MAX)
         _within("electrical.z_axis", "ease_after_travel_percent", self.ease_after_travel_percent, 1, _PERCENT_MAX)
+        _within("electrical.z_axis", "reversal_settle_ms", self.reversal_settle_ms, 0, _UINT16_MAX)
+        _within("electrical.z_axis", "home_duty_percent", self.home_duty_percent, 1, _PERCENT_MAX)
+        if self.home_duty_percent > self.duty_peak_percent:
+            raise ConfigError("electrical.z_axis: home_duty_percent must not exceed duty_peak_percent (homing is the slow move)")
+        if self.home_timeout_factor < 1.0:
+            raise ConfigError(f"electrical.z_axis.home_timeout_factor must be >= 1, got {self.home_timeout_factor}")
         _optional_positive("electrical.z_axis", full_travel_ms=self.full_travel_ms)
         if self.full_travel_ms is not None:
             _within("electrical.z_axis", "full_travel_ms", self.full_travel_ms, 1, _UINT32_MAX)

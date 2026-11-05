@@ -20,11 +20,18 @@ ZConfig ZConfig::from_project() {
   config.duty_ramp_ms = config::kZDutyRampMs;
   config.duty_eased_percent = config::kZDutyEasedPercent;
   config.ease_after_travel_percent = config::kZEaseAfterTravelPercent;
+  config.reversal_settle_ms = config::kZReversalSettleMs;
+  config.home_duty_percent = config::kZHomeDutyPercent;
+  config.home_timeout_factor = config::kZHomeTimeoutFactor;
   return config;
 }
 
 uint32_t ZConfig::timeout_ms() const {
   return static_cast<uint32_t>(lround(static_cast<double>(timeout_factor) * static_cast<double>(full_travel_ms)));
+}
+
+uint32_t ZConfig::home_timeout_ms() const {
+  return static_cast<uint32_t>(lround(static_cast<double>(home_timeout_factor) * static_cast<double>(full_travel_ms)));
 }
 
 uint8_t ZConfig::duty_percent(uint32_t elapsed_ms) const {
@@ -66,6 +73,9 @@ ZAxis::ZAxis(const ZConfig& config)
       bottom_(config.debounce_ms),
       drive_(ZDrive::kCoast),
       moving_(false),
+      settling_(false),
+      settle_started_ms_(0),
+      kind_(ZMoveKind::kNormal),
       toward_top_(false),
       limit_reached_(false),
       limit_z_latched_(false),
@@ -74,9 +84,10 @@ ZAxis::ZAxis(const ZConfig& config)
       release_grace_running_(false),
       release_grace_since_ms_(0),
       started_ms_(0),
+      drive_started_ms_(0),
       duty_(0) {}
 
-ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms) {
+ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms, ZMoveKind kind) {
   if (!config_.configured()) {
     return StartResult::kNotConfigured;
   }
@@ -87,22 +98,42 @@ ZAxis::StartResult ZAxis::start(bool toward_top, uint32_t now_ms) {
     }
     return StartResult::kAlreadyThere;
   }
-  drive_ = toward_top ? ZDrive::kRaise : ZDrive::kLower;
+  // The reversal rule: a running move in the other direction is braked first, and the new one waits for the settle time.
+  const bool reversing = moving_ && toward_top != toward_top_;
   toward_top_ = toward_top;
-  if (!toward_top) {
-    release_expected_ = true;
-    release_grace_running_ = false;
-  }
+  kind_ = kind;
   moving_ = true;
   limit_reached_ = false;
   started_ms_ = now_ms;
-  duty_ = config_.duty_percent(0);
+  if (!toward_top) {  // a lowering command is what lets the top switch release, also while it waits out the reversal
+    release_expected_ = true;
+    release_grace_running_ = false;
+  }
+  if (reversing && config_.reversal_settle_ms > 0) {
+    settling_ = true;
+    settle_started_ms_ = now_ms;
+    drive_ = ZDrive::kBrake;
+    return StartResult::kStarted;
+  }
+  begin_drive(now_ms);
   return StartResult::kStarted;
+}
+
+void ZAxis::begin_drive(uint32_t now_ms) {
+  settling_ = false;
+  drive_ = toward_top_ ? ZDrive::kRaise : ZDrive::kLower;
+  if (!toward_top_) {
+    release_expected_ = true;
+    release_grace_running_ = false;
+  }
+  drive_started_ms_ = now_ms;
+  duty_ = kind_ == ZMoveKind::kHoming ? config_.home_duty_percent : config_.duty_percent(0);
 }
 
 void ZAxis::stop() {
   drive_ = ZDrive::kBrake;
   moving_ = false;
+  settling_ = false;
   limit_reached_ = false;
 }
 
@@ -151,18 +182,30 @@ ZEvent ZAxis::poll(uint32_t now_ms, bool top_actuated, bool bottom_actuated) {
   if (!moving_) {
     return ZEvent::kNone;
   }
+  if (settling_) {  // braked for the reversal rule: the move starts when the motor has had its settle time
+    if (static_cast<uint32_t>(now_ms - settle_started_ms_) < config_.reversal_settle_ms) {
+      return static_cast<uint32_t>(now_ms - started_ms_) >= move_timeout_ms() ? timeout_now() : ZEvent::kNone;
+    }
+    begin_drive(now_ms);
+  }
   if (limit_reached_ && (toward_top_ ? top_stable : bottom_stable)) {
     moving_ = false;
     return ZEvent::kDone;
   }
-  if (!limit_reached_) {
-    duty_ = config_.duty_percent(static_cast<uint32_t>(now_ms - started_ms_));
+  if (!limit_reached_ && kind_ == ZMoveKind::kNormal) {
+    duty_ = config_.duty_percent(static_cast<uint32_t>(now_ms - drive_started_ms_));
   }
-  if (static_cast<uint32_t>(now_ms - started_ms_) >= config_.timeout_ms()) {
-    brake_now();
-    return ZEvent::kTimeout;
+  if (static_cast<uint32_t>(now_ms - started_ms_) >= move_timeout_ms()) {
+    return timeout_now();
   }
   return ZEvent::kNone;
+}
+
+uint32_t ZAxis::move_timeout_ms() const { return kind_ == ZMoveKind::kHoming ? config_.home_timeout_ms() : config_.timeout_ms(); }
+
+ZEvent ZAxis::timeout_now() {
+  brake_now();
+  return ZEvent::kTimeout;
 }
 
 protocol::ZState ZAxis::state() const {

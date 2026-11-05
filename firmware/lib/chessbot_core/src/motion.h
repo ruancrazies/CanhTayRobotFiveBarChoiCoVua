@@ -45,7 +45,7 @@ struct MotionConfig {
   bool within_limits(double alpha_deg, double beta_deg) const;
 };
 
-// Step counts are relative to the power-up position until homing exists (stage 4b-5): step 0 is angle 0.
+// Step counts are relative to the power-up position (step 0 is angle 0) until a HOME sets the origin from the measured angles (stage 4b-4 S5).
 int32_t angle_to_steps(const MotionConfig& config, double angle_deg);
 double steps_to_angle(const MotionConfig& config, int32_t steps);
 

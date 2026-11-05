@@ -83,6 +83,9 @@ ZConfig z_config(uint32_t full_travel_ms = 5000) {
   config.duty_ramp_ms = 500;
   config.duty_eased_percent = 40;
   config.ease_after_travel_percent = 80;
+  config.reversal_settle_ms = 200;  // brake this long before reversing a running move
+  config.home_duty_percent = 30;    // HOME raises Z at this constant duty
+  config.home_timeout_factor = 3.0f;  // HOME's Z phase: 15000 ms
   return config;
 }
 
@@ -233,15 +236,74 @@ void test_a_z_move_is_not_refused_when_the_arm_is_not_homed() {
   expect(bench.send("ZDOWN"), {"ok"}, "ZDOWN");  // Z moves are what homing itself is made of
 }
 
-void test_a_new_z_move_replaces_the_running_one() {
+// THE REVERSAL RULE (SPEC 10.2): a Z command that replaces a running move in the OPPOSITE direction brakes first, waits
+// reversal_settle_ms (200 ms in z_config) and only then drives the new direction. One rule for ZUP, ZDOWN and HOME's Z part.
+void test_a_new_z_move_in_the_opposite_direction_brakes_first_and_drives_after_the_settle_time() {
   Bench bench;
   bench.send("ZDOWN");
   bench.hardware.top = false;
   bench.run(1000);
+  bench.hardware.events.clear();
   expect(bench.send("ZUP"), {"ok"}, "ZUP replaces ZDOWN");
-  TEST_ASSERT_EQUAL_STRING("raise:40", bench.hardware.last_z().c_str());  // the ramp starts again
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());  // the spinning motor is braked, not reversed
+  bench.run(199);
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());  // still settling
+  bench.run(1);
+  TEST_ASSERT_EQUAL_STRING("raise:40", bench.hardware.last_z().c_str());  // 200 ms after the command: the ramp starts
   bench.hardware.top = true;
   expect(bench.run(20), {"done"}, "only the ZUP is reported");
+}
+
+void test_the_reversal_calls_brake_before_raise_and_never_a_raise_without_a_brake_between() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.hardware.events.clear();
+  bench.send("ZUP");
+  bench.run(250);
+  std::vector<std::string> z;  // only the Z drive calls since the ZUP
+  for (const std::string& event : bench.hardware.events) {
+    if (event.rfind("brake", 0) == 0 || event.rfind("raise", 0) == 0 || event.rfind("lower", 0) == 0) z.push_back(event);
+  }
+  TEST_ASSERT_TRUE(z.size() >= 2);  // (the raise duty then ramps: more raise calls follow)
+  for (const std::string& call : z) TEST_ASSERT_TRUE(call.rfind("lower", 0) != 0);
+  TEST_ASSERT_EQUAL_STRING("brake:100", z[0].c_str());  // never "lower" straight into "raise"
+  TEST_ASSERT_EQUAL_STRING("raise:40", z[1].c_str());
+}
+
+void test_a_new_z_move_in_the_same_direction_restarts_the_ramp_at_once() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  expect(bench.send("ZDOWN"), {"ok"}, "ZDOWN again");
+  TEST_ASSERT_EQUAL_STRING("lower:40", bench.hardware.last_z().c_str());  // no settle: the direction does not change
+}
+
+void test_a_zstop_during_the_settle_time_cancels_the_pending_move_and_its_done() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.send("ZUP");
+  bench.run(100);
+  expect(bench.send("ZSTOP"), {"ok"}, "ZSTOP");
+  bench.hardware.top = true;
+  expect(bench.run(1000), {}, "no done");
+  TEST_ASSERT_EQUAL_STRING("brake:100", bench.hardware.last_z().c_str());
+}
+
+void test_the_timeout_of_a_reversed_move_counts_from_the_command_not_from_the_end_of_the_settle_time() {
+  Bench bench;
+  bench.send("ZDOWN");
+  bench.hardware.top = false;
+  bench.run(1000);
+  bench.send("ZUP");
+  bench.hardware.top = false;
+  const uint32_t timeout = 7500;  // 1.5 x 5000 ms
+  expect(bench.run(timeout - 1), {}, "not yet");
+  expect(bench.run(1), {"!alarm:Z_TIMEOUT"}, "the timeout");
 }
 
 void test_zdown_replaced_by_zup_while_still_on_the_top_switch_just_brakes() {
@@ -462,7 +524,11 @@ int main(int, char**) {
   RUN_TEST(test_zup_at_top_and_zdown_at_bottom_are_ok_and_done_at_once_and_drive_nothing);
   RUN_TEST(test_z_needs_no_joint_driver);
   RUN_TEST(test_a_z_move_is_not_refused_when_the_arm_is_not_homed);
-  RUN_TEST(test_a_new_z_move_replaces_the_running_one);
+  RUN_TEST(test_a_new_z_move_in_the_opposite_direction_brakes_first_and_drives_after_the_settle_time);
+  RUN_TEST(test_the_reversal_calls_brake_before_raise_and_never_a_raise_without_a_brake_between);
+  RUN_TEST(test_a_new_z_move_in_the_same_direction_restarts_the_ramp_at_once);
+  RUN_TEST(test_a_zstop_during_the_settle_time_cancels_the_pending_move_and_its_done);
+  RUN_TEST(test_the_timeout_of_a_reversed_move_counts_from_the_command_not_from_the_end_of_the_settle_time);
   RUN_TEST(test_zdown_replaced_by_zup_while_still_on_the_top_switch_just_brakes);
   RUN_TEST(test_an_unmeasured_travel_time_refuses_z_moves_with_error_2);
   RUN_TEST(test_zstop_brakes_answers_ok_and_cancels_the_done);

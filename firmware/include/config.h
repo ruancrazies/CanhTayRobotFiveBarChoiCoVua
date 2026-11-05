@@ -16,7 +16,7 @@ namespace config {
 
 // ---- Identity --------------------------------------------------------------------------------
 // firmware.version: FW= of the INFO reply: one token, no spaces, no '='
-constexpr char kFirmwareVersion[] = "4b3-s4";
+constexpr char kFirmwareVersion[] = "4b-s5";
 
 // ---- Serial ----------------------------------------------------------------------------------
 // serial.baud: serial baud rate (SPEC 5: suggested 115200); platformio.ini monitor_speed must equal it (a test checks)
@@ -98,6 +98,15 @@ constexpr uint8_t kZDutyEasedPercent = 40;
 // electrical.z_axis.ease_after_travel_percent: the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent
 // ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
 constexpr uint8_t kZEaseAfterTravelPercent = 80;
+// electrical.z_axis.reversal_settle_ms: REVERSAL RULE (ZUP, ZDOWN and the Z part of HOME): a Z command that replaces a running move in the OPPOSITE direction first brakes the motor (ENA fully on, IN1 equal IN2) and waits this long before it drives the other way, so the L298 never reverses a spinning motor at once; the move's timeout still counts from the command. Same direction or a motor at rest: no wait
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint16_t kZReversalSettleMs = 200;
+// electrical.z_axis.home_duty_percent: Z motor duty while HOME raises Z to the top switch ("raise slowly"), in percent of full PWM: constant, no ramp, no easing
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr uint8_t kZHomeDutyPercent = 35;
+// electrical.z_axis.home_timeout_factor: HOME's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT
+// ASSUMED: not confirmed on the real hardware (listed in `assumed` of settings.yaml).
+constexpr float kZHomeTimeoutFactor = 3.0f;
 
 // ---- Inputs ----------------------------------------------------------------------------------
 // electrical.limit_switches.debounce_ms: debounce window the firmware uses (SPEC 4.3: 5 to 10 ms)
