@@ -59,3 +59,13 @@ def test_the_checklist_keeps_the_hardware_constants_and_names_the_generator() ->
     assert "python -m tools.gen_all" in CHECKLIST and "Do not change the hardware constants" in CHECKLIST
     assert "FW=4b-s5" in CHECKLIST and SETTINGS["firmware"]["version"] == "4b-s5"
     assert str(SETTINGS["drive"]["full_steps_per_rev"] * SETTINGS["drive"]["microstepping"]) == "3200" and "3200" in CHECKLIST  # the steps the text quotes
+
+
+def test_every_move_the_checklist_asks_for_is_inside_the_soft_limits() -> None:
+    """The owner types these lines at the bench: a move outside motion.joint_limits answers error:2 and teaches nothing."""
+    limits = SETTINGS["motion"]["joint_limits"]
+    moves = re.findall(r"MOVE A=(-?[0-9.]+) B=(-?[0-9.]+)", CHECKLIST)
+    assert moves, "the checklist has no MOVE line at all"
+    for a, b in moves:
+        assert limits["alpha_min_deg"] <= float(a) <= limits["alpha_max_deg"], f"MOVE A={a} is outside the alpha soft limits"
+        assert limits["beta_min_deg"] <= float(b) <= limits["beta_max_deg"], f"MOVE B={b} is outside the beta soft limits"
