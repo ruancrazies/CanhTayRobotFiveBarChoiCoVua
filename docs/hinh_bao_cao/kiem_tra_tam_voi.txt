@@ -1,0 +1,4 @@
+2026-12-05 16:38:11,157 INFO    desktop_app.utils.settings: Applied the local overlay C:\chessrobot_final\config\local.yaml
+2026-12-05 16:38:11,157 INFO    desktop_app.utils.settings: Engine path 'stockfish/stockfish-windows-x86-64-universal.exe' comes from local_file (it overrides 'stockfish/stockfish-windows-x86-64-universal.exe' from settings.yaml)
+2026-12-05 16:38:11,157 INFO    desktop_app.utils.settings: Loaded settings from C:\chessrobot_final\config\settings.yaml (94 assumed value(s))
+arm: l=100 m=200 n=250 k=150 s=31 mm; park (0.0, 120.0), capture slot 1 (-190.0, 160.0); reach: all points OK

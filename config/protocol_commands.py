@@ -40,7 +40,7 @@ from enum import Enum, IntEnum
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
-PROTOCOL_VERSION = 1  # our own protocol revision, reported by INFO as PROTO=
+PROTOCOL_VERSION = 2  # our own protocol revision, reported by INFO as PROTO= (2: JOG was added)
 LINE_TERMINATOR = "\n"
 FLOAT_DECIMALS = 3
 
@@ -56,6 +56,7 @@ class CommandName(str, Enum):
 
     HOME = "HOME"
     MOVE = "MOVE"
+    JOG = "JOG"
     ZUP = "ZUP"
     ZDOWN = "ZDOWN"
     ZSTOP = "ZSTOP"
@@ -77,7 +78,7 @@ class ErrorCode(IntEnum):
     UNRECOGNIZED = 1  # unrecognized command
     BAD_PARAMETER = 2  # missing or out-of-range parameter
     QUEUE_FULL = 3  # the motion queue is full; the command was NOT queued
-    NOT_HOMED = 4  # not homed (for MOVE also: Z not at TOP)
+    NOT_HOMED = 4  # not homed (for MOVE also: Z not at TOP or still moving; for ZDOWN: a MOVE is queued or running)
     IN_ESTOP = 5  # the ESTOP flag is set
     DRIVERS_DISABLED = 6  # the joint drivers are disabled (MOVE, and HOME when it moves the joints)
 
@@ -91,7 +92,7 @@ CHECK_ORDER: tuple[ErrorCode, ...] = (
     ErrorCode.BAD_PARAMETER,  # 2. missing, malformed or out-of-range parameter
     ErrorCode.IN_ESTOP,  # 3. the ESTOP flag is set and the command is not accepted in an ESTOP
     ErrorCode.DRIVERS_DISABLED,  # 4. the command needs the joint drivers and they are disabled
-    ErrorCode.NOT_HOMED,  # 5. the command needs a homed arm (MOVE; HOME AB also needs Z at TOP)
+    ErrorCode.NOT_HOMED,  # 5. the command needs a homed arm (MOVE; HOME AB also needs Z at TOP) or breaks the Z-joint interlock (ZDOWN with joints busy)
     ErrorCode.QUEUE_FULL,  # 6. the motion queue has no room
 )
 
@@ -189,6 +190,12 @@ _COMMAND_LIST: tuple[CommandSpec, ...] = (
         CommandName.MOVE.value,
         (_float("A"), _float("B"), _float("F", positive=True)),
         "Queue a move of both joints to alpha (A) and beta (B) at speed F; no Z parameter; needs the drivers enabled (error:6)",
+    ),
+    CommandSpec(
+        CommandName.JOG.value,
+        (_float("A"), _float("B"), _float("F", positive=True)),
+        "Manual relative move of both joints by A and B degrees at speed F; needs neither homing nor the sensors, only the "
+        "drivers (error:6), Z at TOP and idle joints (error:4)",
     ),
     CommandSpec(CommandName.ZUP.value, (), "Raise Z until limit #1 triggers", completion=Completion.DONE),
     CommandSpec(CommandName.ZDOWN.value, (), "Lower Z until limit #2 triggers", completion=Completion.DONE),

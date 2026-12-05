@@ -63,11 +63,11 @@ PINS: tuple[tuple[str, tuple[Constant, ...]], ...] = (
         ),
     ),
     (
-        "L298 (Z motor).",
+        "A4988 (Z stepper).",
         (
-            Constant("kL298Ena", "uint8_t", "pins.z_motor.pwm"),
-            Constant("kL298In1", "uint8_t", "pins.z_motor.in1_raise"),
-            Constant("kL298In2", "uint8_t", "pins.z_motor.in2_lower"),
+            Constant("kA4988En", "uint8_t", "pins.z_motor.en"),
+            Constant("kA4988Step", "uint8_t", "pins.z_motor.step"),
+            Constant("kA4988Dir", "uint8_t", "pins.z_motor.dir"),
         ),
     ),
     (
@@ -111,18 +111,14 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
         (
             Constant("kTb6600EnaLevelEnabled", "bool", "electrical.tb6600.ena_level_driver_enabled", kind="level"),
             Constant("kTb6600EnaLevelDisabled", "bool", "electrical.tb6600.ena_level_driver_disabled", kind="level"),
-            Constant("kZMotorPinsBootLevel", "bool", "electrical.z_axis.motor_pins_boot_level", kind="level"),
             Constant("kLimitActuatedLevel", "bool", "electrical.limit_switches.actuated_level", kind="level"),
         ),
     ),
     (
         "PWM (SPEC 10.2: LEDC, separate channels and timers)",
         (
-            Constant("kZMotorPwmHz", "uint32_t", "electrical.z_axis.pwm_frequency_hz"),
             Constant("kServoPwmHz", "uint32_t", "electrical.servo.pwm_frequency_hz"),
-            Constant("kZMotorLedcChannel", "uint8_t", "electrical.z_axis.ledc_channel"),
             Constant("kServoLedcChannel", "uint8_t", "electrical.servo.ledc_channel"),
-            Constant("kZMotorPwmResolutionBits", "uint8_t", "electrical.z_axis.pwm_resolution_bits"),
             Constant("kServoPwmResolutionBits", "uint8_t", "electrical.servo.pwm_resolution_bits"),
             Constant("kServoPulseMinUs", "uint16_t", "electrical.servo.pulse_at_0_deg_us"),
             Constant("kServoPulseMaxUs", "uint16_t", "electrical.servo.pulse_at_180_deg_us"),
@@ -135,13 +131,8 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
         (
             Constant("kZTimeoutFactor", "float", "electrical.z_axis.timeout_factor"),
             Constant("kZFullTravelMs", "uint32_t", "electrical.z_axis.full_travel_ms", when_null=0),
-            Constant("kZDutyStartPercent", "uint8_t", "electrical.z_axis.duty_start_percent"),
-            Constant("kZDutyPeakPercent", "uint8_t", "electrical.z_axis.duty_peak_percent"),
-            Constant("kZDutyRampMs", "uint16_t", "electrical.z_axis.duty_ramp_ms"),
-            Constant("kZDutyEasedPercent", "uint8_t", "electrical.z_axis.duty_eased_percent"),
             Constant("kZEaseAfterTravelPercent", "uint8_t", "electrical.z_axis.ease_after_travel_percent"),
             Constant("kZReverseSettleMs", "uint16_t", "electrical.z_axis.reverse_settle_ms"),
-            Constant("kZHomeDutyPercent", "uint8_t", "electrical.z_axis.home_duty_percent"),
             Constant("kZHomeTimeoutFactor", "float", "electrical.z_axis.home_timeout_factor"),
         ),
     ),
@@ -163,11 +154,13 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
             Constant("kMaxSpeedDegPerS", "double", "motion.max_speed_deg_s", when_null=0),
             Constant("kDirectionChangeDelayUs", "uint16_t", "motion.direction_change_delay_us", when_null=0),
             Constant("kStepLossThresholdDeg", "float", "motion.step_loss_threshold_deg"),
+            Constant("kHomeJointsTimeoutMs", "uint32_t", "motion.home_joints_timeout_ms"),
             Constant("kJointAlphaMinDeg", "double", "motion.joint_limits.alpha_min_deg", when_null=0),
             Constant("kJointAlphaMaxDeg", "double", "motion.joint_limits.alpha_max_deg", when_null=0),
             Constant("kJointBetaMinDeg", "double", "motion.joint_limits.beta_min_deg", when_null=0),
             Constant("kJointBetaMaxDeg", "double", "motion.joint_limits.beta_max_deg", when_null=0),
             Constant("kBenchMoveWithoutHoming", "bool", "motion.bench_move_without_homing"),
+            Constant("kJogMaxStepDeg", "double", "motion.jog_max_step_deg", when_null=0),
         ),
     ),
     (
@@ -176,6 +169,7 @@ CONFIG: tuple[tuple[str, tuple[Constant, ...]], ...] = (
             Constant("kSensorRMin", "float", "electrical.as5600.r_fault_low"),
             Constant("kSensorRMax", "float", "electrical.as5600.r_fault_high"),
             Constant("kSensorVddMinV", "float", "electrical.as5600.vdd_min_v"),
+            Constant("kSensorSystemErrorDeg", "float", "electrical.as5600.system_error_deg"),
         ),
     ),
     (

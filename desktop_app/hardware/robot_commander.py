@@ -58,6 +58,7 @@ used, and only this module of the ``hardware`` package touches the core.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -65,10 +66,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Deque, Optional, Protocol, Union
 
+import numpy as np
+
 from config.protocol_commands import COMMANDS, AlarmCode, CommandName, Completion, ErrorCode, ZState
 from desktop_app.core.event_bus import EventBus
 from desktop_app.core.fsm import FsmRequest, Trigger
 from desktop_app.core.move_planner import GripStep, MoveChain, MoveStep, Step, ZDownStep, ZUpStep
+from desktop_app.hardware.firmware_check import FirmwareCheck, verify_firmware
 from desktop_app.hardware.protocol import (
     Alarm,
     Command,
@@ -77,10 +81,12 @@ from desktop_app.hardware.protocol import (
     EncodeError,
     ErrorResponse,
     Ok,
+    frame,
 )
 from desktop_app.hardware.serial_link import (
     BadLine,
     Connected,
+    Desynced,
     Disconnected,
     LinkDownError,
     LinkError,
@@ -98,9 +104,12 @@ logger = logging.getLogger(__name__)
 _PING = CommandName.PING.value
 _WAIT = CommandName.WAIT.value
 _POS = CommandName.POS.value
+_INFO = CommandName.INFO.value
 _MOVE = CommandName.MOVE.value
+_JOG = CommandName.JOG.value
 _ZUP = CommandName.ZUP.value
 _ZDOWN = CommandName.ZDOWN.value
+_ZSTOP = CommandName.ZSTOP.value
 _GRIP = CommandName.GRIP.value
 _HOME = CommandName.HOME.value
 _RESET = CommandName.RESET.value
@@ -108,6 +117,8 @@ _DISABLE = CommandName.DISABLE.value
 _ENABLE = CommandName.ENABLE.value
 _ESTOP = CommandName.ESTOP.value
 _ACCEL = CommandName.ACCEL.value
+
+JOG_JOINT_AXES = ("alpha", "beta")  # the axes a jog_joint() step may name; Z has its own jog_z()
 
 
 # --------------------------------------------------------------------------- #
@@ -176,6 +187,10 @@ class ReplyTimeoutError(CommanderError):
     """The ESP32 did not answer in time."""
 
 
+class HomingFailedError(CommanderError):
+    """HOME said ``done`` but ``POS`` shows Z is not at TOP: the Commander is NOT homed (and has sent an ESTOP)."""
+
+
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #
@@ -196,6 +211,7 @@ class CommanderSettings:
     queue_retry_s: float  # pause before a MOVE refused with error:3 (queue full) is sent again
     queue_full_timeout_s: float  # give up (and stop the chain) when the queue stays full this long
     acceleration: Optional[float] = None  # ACCEL S= sent before each chain, if set ([TO CONFIRM])
+    jog_speed_deg_s: Optional[float] = None  # F of a manual jog step; None = jogging is refused ([TO CONFIRM])
 
     def __post_init__(self) -> None:
         for name in (
@@ -215,6 +231,8 @@ class CommanderSettings:
             raise ValueError("grip_settle_s must be >= 0")
         if self.acceleration is not None and not self.acceleration > 0:
             raise ValueError("acceleration must be > 0 or None")
+        if self.jog_speed_deg_s is not None and not self.jog_speed_deg_s > 0:
+            raise ValueError("jog_speed_deg_s must be > 0 or None")
 
     @classmethod
     def from_settings(cls, config: Optional[Settings] = None) -> "CommanderSettings":
@@ -240,6 +258,7 @@ class CommanderSettings:
             queue_retry_s=to_seconds(cfg.queue_retry_ms),
             queue_full_timeout_s=to_seconds(cfg.queue_full_timeout_ms),
             acceleration=cfg.acceleration_deg_s2,
+            jog_speed_deg_s=cfg.jog_speed_deg_s,
         )
 
 
@@ -337,7 +356,25 @@ def _plan_steps(steps: tuple[Step, ...], settings: CommanderSettings) -> tuple[P
     if z_down:
         raise PlanError("the chain ends with Z down")
     drain()
+    _encode_every_command(items)
     return tuple(items)
+
+
+def _encode_every_command(items: list[PlanItem]) -> None:
+    """Encode (and frame) EVERY command of the plan now, before the first one is sent.
+
+    A command that cannot be written (a NaN or an angle outside its declared range, from a bad trajectory or a bad setting) would
+    otherwise show up in the middle of the chain, when the link refuses it: with Z possibly already down, a piece in the gripper
+    and the commands before it already carried out. Found here, nothing has been sent and nothing has moved.
+    """
+    longest = get_settings().serial.max_line_bytes  # the firmware's limit: a longer line is dropped there, mid-chain
+    for number, item in enumerate(items, start=1):
+        try:
+            wire = frame(item.command.encode()).encode("ascii")
+            if len(wire) > longest:
+                raise EncodeError(f"the line is {len(wire)} bytes, the limit is {longest}")
+        except (EncodeError, ValueError) as exc:
+            raise PlanError(f"command {number} of {len(items)} ({item.kind.name}: {item.command.name}) cannot be encoded: {exc}") from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -366,6 +403,7 @@ class _Request:
     error: Optional[ErrorCode] = None
     data: Optional[DataLine] = None
     dead: bool = False  # our own DISABLE ended the operation that sent it: its done is not waited for any more
+    done_cancelled: bool = False  # our own ZSTOP cancelled the done of this ZUP / ZDOWN: none will come, so none is owed
 
     @property
     def answered(self) -> bool:
@@ -385,10 +423,13 @@ class RobotCommander:
         joint_limits: Optional[JointLimitsConfig] = None,
     ) -> None:
         self._joint_limits = joint_limits if joint_limits is not None else get_settings().motion.joint_limits
+        self._jog_max_step_deg = get_settings().motion.jog_max_step_deg  # the firmware's cap of one JOG (error:2 above it)
         self._clock = clock  # every deadline and the heartbeat schedule read it; tests inject a manual clock
         shared = get_settings()
         self._join_timeout_s = to_seconds(shared.timeouts.thread_join_ms)  # how long stop() waits for the PING thread
         self._clock_poll_s = to_seconds(shared.commander.clock_poll_ms)  # waits wake this often to re-read the clock
+        servo = shared.electrical.servo
+        self._servo_range_deg = (servo.angle_min_deg, servo.angle_max_deg)  # what the firmware accepts for GRIP S (else error:2)
         self._link = link
         self._planner = planner
         self._settings = settings
@@ -402,12 +443,16 @@ class RobotCommander:
         self._stop_cause: Optional[CommanderError] = None  # what the last epoch bump was: an alarm or our DISABLE
         self._stale_z_dones = 0  # dones still owed by a ZUP / ZDOWN that DISABLE did not cancel: ignore them
         self._homed = False
-        self._needs_reset = False
+        self._homing = False  # a HOME is in flight: a SENSOR_FAULT now stops the firmware (and this HOME), as when homed
+        # True from the start: the firmware may still be latched in an ESTOP / alarm from an earlier run of the program, and then
+        # ENABLE is error:5 and home() would raise before it ever sent RESET. RESET is harmless when nothing is latched.
+        self._needs_reset = True
         self._bench = False
         self._comms_dead = False
         self._ping_thread: Optional[threading.Thread] = None
         self._ping_stop = threading.Event()
         self._started = False
+        self.firmware: Optional[FirmwareCheck] = None  # the last check_firmware() result
         self.alarms_published: list[str] = []
 
     # ------------------------------------------------------------------ #
@@ -562,30 +607,360 @@ class RobotCommander:
                 logger.error("%s", message)
                 raise JointLimitError(message)
 
+    def hover(self, leg: MoveStep, label: str) -> DataLine:
+        """Take the arm along one straight leg with Z at TOP and no piece: the Maintenance and Calibration tabs take the gripper
+        over a square to measure its offset (SPEC 6.5), or back to the park point.
+
+        The leg is the planner's (``MovePlanner.plan_hover``), so it was checked point by point already; the Commander checks the
+        joint limits again before it sends anything and then runs it like the first leg of a chain, at ``move_speed_deg_s``: the
+        homed arm, the link up, Z at TOP and the arm standing at the first point of the leg (``start_tolerance_deg``, commanded and
+        AS5600 angle alike). It moves nothing a placeholder describes (no pick, no drop), so unlike a chain it is not held back by
+        the placeholder guard; it is the operator's tool for measuring the board those placeholders are waiting for.
+
+        Returns:
+            The ``POS`` data line after the move.
+
+        Raises:
+            JointLimitError: a point is outside the joint limits (nothing was sent).
+            NotReadyError / NotAtStartError: link down, homing required, Z not at TOP, or the arm is not at the start of the leg.
+            RobotAlarmError / CommandFailedError / ReplyTimeoutError: as for a chain.
+        """
+        plan = _plan_steps((leg,), self._settings)
+        self._check_joint_limits((leg,), label)
+        self._run(plan, _first_point(leg), label)
+        return self.position()
+
     def home(self) -> None:
-        """Homing (FSM state HOMING): RESET first when an alarm is latched, then HOME and its ``done``.
+        """Homing (FSM state HOMING): RESET first when an alarm is latched, then HOME and its ``done``, then a ``POS`` that must say Z=TOP.
 
         Allowed through a real port even with placeholders: it moves nothing the placeholders describe.
         """
         with self._op_lock:
             epoch = self._begin()
             if self._needs_reset:
-                self._finish(self._submit(Command(_RESET, {})), epoch)
+                self._finish(self._submit(Command(_RESET, {}), epoch=epoch), epoch)
                 self._needs_reset = False
             # HOME never enables the drivers (SPEC 5.1) and a HOME that moves the joints is error:6 while they are
             # disabled, so the PC enables them first. ENABLE is idempotent, and it comes after RESET (error:5 before).
-            self._finish(self._submit(Command(_ENABLE, {})), epoch)
-            self._finish(self._submit(Command(_HOME, {})), epoch)
-            self._homed = True
+            self._finish(self._submit(Command(_ENABLE, {}), epoch=epoch), epoch)
+            with self._cond:
+                self._homing = True
+            try:
+                self._finish(self._submit(Command(_HOME, {}), epoch=epoch), epoch)
+            finally:
+                with self._cond:
+                    self._homing = False
+            # A done is not proof: it may be a stale one, or Z may have moved since. Look at Z before believing in the homing.
+            data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+            assert data is not None
+            if data.fields["Z"] != ZState.TOP.value:
+                logger.error("HOME was done but Z is %s, not at the top: emergency stop, not homed", data.fields["Z"])
+                self._best_effort_estop()
+                raise HomingFailedError(f"HOME was acknowledged with done but Z is {data.fields['Z']}, not at the top")
+            with self._cond:  # an alarm that came meanwhile (the epoch moved) wins: never mark a homing that an alarm has just cancelled
+                if (alarm := self._alarm_since(epoch)) is not None:
+                    raise alarm
+                self._homed = True
             logger.info("homed")
 
     def position(self) -> DataLine:
         """The ``POS`` data line (A, B, SA, SB, NA, NB, Z)."""
         with self._op_lock:
             epoch = self._begin()
-            data = self._finish(self._submit(Command(_POS, {})), epoch).data
+            data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
             assert data is not None
             return data
+
+    def info(self) -> DataLine:
+        """The ``INFO`` data line (FW, PROTO). INFO is accepted in every state, ESTOP included."""
+        with self._op_lock:
+            epoch = self._begin()
+            data = self._finish(self._submit(Command(_INFO, {}), epoch=epoch), epoch).data
+            assert data is not None
+            return data
+
+    def check_firmware(self, expected_firmware: str) -> FirmwareCheck:
+        """Ask ``INFO`` and compare it with ``expected_firmware`` and ``PROTOCOL_VERSION``; the result is kept in ``firmware``."""
+        check = verify_firmware(self.info(), expected_firmware)
+        self.firmware = check
+        if check.ok:
+            logger.info("%s", check.describe())
+        else:
+            logger.error("the firmware does not match the configuration: %s", check.describe())
+        return check
+
+    def jog_joint(self, axis: str, delta_deg: float) -> DataLine:
+        """Turn one joint by ``delta_deg`` (relative): the Manual and Maintenance tabs' jog, only with the FSM idle.
+
+        **Not homed** (the independent manual control): one ``JOG`` (SPEC 5.1), which needs neither homing nor the AS5600 sensors.
+        The step must be at most ``motion.jog_max_step_deg`` and Z must be at TOP; the soft limits are NOT checked, because before
+        homing the angles are counted from power-up and say nothing about where the arm really is. The operator watches the arm.
+
+        **Homed**: the checks a chain gets. A chain is checked point by point before it is sent; a jog is one MOVE, checked here
+        before it is sent:
+
+        * homed, with the link up, and Z at TOP (the Z-joint interlock; the firmware refuses it too);
+        * the commanded angle and the AS5600 angle of each joint agree within ``start_tolerance_deg`` (a joint that lost steps is
+          not jogged from where the PC thinks it is);
+        * ``motion.joint_limits`` are configured and the target is inside them (inclusive). Unlike a chain, a jog with the limits
+          null is refused: there is no planner behind it to have checked the point;
+        * ``commander.jog_speed_deg_s`` is set (``F`` of the MOVE).
+
+        Nothing is sent when a check fails. The arm is left where the jog put it; the next chain starts with the start check
+        (``NotAtStartError``), so the operator jogs it back to the park point or homes it again.
+
+        Returns:
+            The ``POS`` data line after the move.
+
+        Raises:
+            CommanderError: unknown axis, zero or non-finite step, or no jog speed.
+            NotReadyError: link down, homing required, Z not at TOP, or an angle that disagrees with its sensor.
+            JointLimitError: the limits are null, or the target is outside them.
+            CommandFailedError / ReplyTimeoutError / RobotAlarmError: as for a chain.
+        """
+        if axis not in JOG_JOINT_AXES:
+            raise CommanderError(f"unknown jog axis {axis!r}: {', '.join(JOG_JOINT_AXES)}")
+        if isinstance(delta_deg, bool) or not isinstance(delta_deg, (int, float)) or not math.isfinite(delta_deg) or delta_deg == 0:
+            raise CommanderError(f"a jog step must be a finite number of degrees other than 0, got {delta_deg!r}")
+        step = float(delta_deg)
+        label = f"jog {axis} by {delta_deg:+g} deg"
+        with self._cond:
+            homed = self._homed
+        if not homed:
+            return self._jog_unhomed(label, (step, 0.0) if axis == "alpha" else (0.0, step))
+
+        def target(alpha: float, beta: float) -> tuple[float, float]:
+            return (alpha + step, beta) if axis == "alpha" else (alpha, beta + step)
+
+        return self._move_joints(label, target)
+
+    def _jog_unhomed(self, label: str, steps: tuple[float, float]) -> DataLine:
+        """One ``JOG`` of the independent manual control: no homing, no sensor, no soft limit; a capped step with Z at TOP."""
+        speed = self._settings.jog_speed_deg_s
+        if speed is None:
+            raise CommanderError("jogging is refused: commander.jog_speed_deg_s is null in config/settings.yaml (not decided yet)")
+        cap = self._jog_max_step_deg
+        if cap is None:
+            raise CommanderError("jogging without homing is refused: motion.jog_max_step_deg is null in config/settings.yaml")
+        if any(abs(step) > cap for step in steps):
+            raise JointLimitError(f"{label}: a step above motion.jog_max_step_deg ({cap:g} deg) is refused; nothing was sent")
+        with self._op_lock:
+            epoch = self._begin()
+            try:
+                self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)
+                data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+                assert data is not None
+                if data.fields["Z"] != ZState.TOP.value:
+                    raise NotReadyError(f"Z is {data.fields['Z']}, not at the top: the joints are not jogged until Z is up")
+                if self._settings.acceleration is not None:
+                    self._finish(self._submit(Command(_ACCEL, {"S": self._settings.acceleration}), epoch=epoch), epoch)
+                self._finish(self._submit(Command(_JOG, {"A": steps[0], "B": steps[1], "F": speed}), epoch=epoch), epoch)
+                self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)
+                data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+                assert data is not None
+            except ReplyTimeoutError:
+                logger.error("%s: no reply in time, emergency stop", label)
+                self._best_effort_estop()
+                raise
+            except CommanderError as exc:
+                logger.error("%s stopped: %s", label, exc)
+                raise
+            logger.info("%s done (not homed, JOG): A=%s B=%s", label, data.fields["A"], data.fields["B"])
+            return data
+
+    def move_joints_to(self, alpha_deg: Optional[float] = None, beta_deg: Optional[float] = None) -> DataLine:
+        """Turn one or both joints to an absolute angle (the Manual tab's "go to"), with exactly the checks of :meth:`jog_joint`.
+
+        A joint given as ``None`` stays at its commanded angle. The move is one MOVE at ``commander.jog_speed_deg_s``, checked
+        against ``motion.joint_limits`` before anything is sent; see :meth:`jog_joint` for the rest (homed, Z at TOP, sensors).
+
+        Returns:
+            The ``POS`` data line after the move.
+
+        Raises:
+            CommanderError: no angle given, or an angle that is not a finite number; or no jog speed.
+            NotReadyError / JointLimitError / CommandFailedError / ReplyTimeoutError / RobotAlarmError: as for :meth:`jog_joint`.
+        """
+        if alpha_deg is None and beta_deg is None:
+            raise CommanderError("move_joints_to needs at least one angle")
+        for name, value in (("alpha", alpha_deg), ("beta", beta_deg)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise CommanderError(f"the {name} angle must be a finite number of degrees, got {value!r}")
+
+        def target(alpha: float, beta: float) -> tuple[float, float]:
+            return (alpha if alpha_deg is None else float(alpha_deg), beta if beta_deg is None else float(beta_deg))
+
+        parts = [f"{name}={value:g}" for name, value in (("alpha", alpha_deg), ("beta", beta_deg)) if value is not None]
+        return self._move_joints(f"move joints to {' '.join(parts)} deg", target)
+
+    def _move_joints(self, label: str, target_for: Callable[[float, float], tuple[float, float]]) -> DataLine:
+        """The one MOVE of a jog or a "go to": ``target_for(commanded alpha, commanded beta)`` gives the target angles."""
+        speed = self._settings.jog_speed_deg_s
+        if speed is None:
+            raise CommanderError("jogging is refused: commander.jog_speed_deg_s is null in config/settings.yaml (not decided yet)")
+        if not self._joint_limits.configured:
+            raise JointLimitError("jogging is refused: motion.joint_limits are null, so the target of a jog cannot be checked")
+        with self._op_lock:
+            epoch = self._begin(require_homed=True)
+            try:
+                self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)
+                data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+                assert data is not None
+                self._check_jog_start(data)
+                target_alpha, target_beta = target_for(float(data.fields["A"]), float(data.fields["B"]))
+                violation = first_joint_limit_violation(np.array([[target_alpha, target_beta]]), self._joint_limits)
+                if violation is not None:
+                    message = f"{label}: the target needs {violation.reason}; nothing was sent"
+                    logger.error("%s", message)
+                    raise JointLimitError(message)
+                if self._settings.acceleration is not None:
+                    self._finish(self._submit(Command(_ACCEL, {"S": self._settings.acceleration}), epoch=epoch), epoch)
+                self._send_move(Command(_MOVE, {"A": target_alpha, "B": target_beta, "F": speed}), epoch)
+                self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)
+                data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+                assert data is not None
+            except ReplyTimeoutError:
+                logger.error("%s: no reply in time, emergency stop", label)
+                self._best_effort_estop()
+                raise
+            except CommanderError as exc:
+                logger.error("%s stopped: %s", label, exc)
+                raise
+            logger.info("%s done: A=%s B=%s", label, data.fields["A"], data.fields["B"])
+            return data
+
+    def _check_jog_start(self, data: DataLine) -> None:
+        """Z at TOP, and each joint's commanded angle within ``start_tolerance_deg`` of its AS5600 angle."""
+        if data.fields["Z"] != ZState.TOP.value:
+            raise NotReadyError(f"Z is {data.fields['Z']}, not at the top: the joints are not jogged until Z is up")
+        tolerance = self._settings.start_tolerance_deg
+        for name in ("A", "B"):
+            commanded, measured = float(data.fields[name]), float(data.fields["S" + name])
+            if abs(commanded - measured) > tolerance:
+                raise NotReadyError(
+                    f"joint {name} is not where it was sent: commanded {commanded:.3f} but the AS5600 reads {measured:.3f} "
+                    f"(tolerance {tolerance:g} deg); home again before jogging"
+                )
+
+    def jog_z(self, up: bool) -> DataLine:
+        """Move Z to the end of its travel: ``ZUP`` to the top switch, or ``ZDOWN`` to the bottom one (the Maintenance tab's Z jog).
+
+        The firmware has no Z position, only the two limit switches and a timeout, so a Z jog always runs the whole travel and the
+        step in millimetres of the request is not a distance. Raising is the safe direction and is allowed without homing (it
+        is how the operator recovers); lowering needs the homed arm and the drivers' interlock: the firmware answers ``error:4`` while
+        the joints are busy, and ``error:2`` while ``electrical.z_axis.full_travel_ms`` is unmeasured.
+
+        Returns:
+            The ``POS`` data line after the move.
+        """
+        with self._op_lock:
+            epoch = self._begin(require_homed=not up)
+            label = "jog Z up" if up else "jog Z down"
+            try:
+                if not up:
+                    self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)  # Z never moves while the joints still do
+                self._finish(self._submit(Command(_ZUP if up else _ZDOWN, {}), epoch=epoch), epoch)
+                data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
+                assert data is not None
+            except ReplyTimeoutError:
+                logger.error("%s: no reply in time, emergency stop", label)
+                self._best_effort_estop()
+                raise
+            except CommanderError as exc:
+                logger.error("%s stopped: %s", label, exc)
+                raise
+            logger.info("%s done: Z=%s", label, data.fields["Z"])
+            return data
+
+    def grip(self, angle_deg: float) -> None:
+        """Turn the gripper servo to ``angle_deg`` and wait ``commander.grip_settle_ms`` (the servo gives no feedback): the Manual tab.
+
+        The firmware needs neither the drivers nor homing nor a Z position for ``GRIP`` (SPEC 5.1); a chain sequences it with Z
+        at the bottom, but an operator testing the gripper by hand may close and open it at any height, so no Z check is made here.
+        The angle is checked against ``electrical.servo.angle_min_deg`` .. ``angle_max_deg`` before anything is sent.
+
+        Raises:
+            CommanderError: the angle is not a finite number inside the servo range (nothing was sent).
+            NotReadyError / CommandFailedError / ReplyTimeoutError / RobotAlarmError: as for every command.
+        """
+        low, high = self._servo_range_deg
+        if isinstance(angle_deg, bool) or not isinstance(angle_deg, (int, float)) or not math.isfinite(angle_deg):
+            raise CommanderError(f"the gripper angle must be a finite number of degrees, got {angle_deg!r}")
+        if not low <= angle_deg <= high:
+            raise CommanderError(f"the gripper angle {angle_deg:g} is outside the servo range {low:g} .. {high:g} deg; nothing was sent")
+        label = f"grip {angle_deg:g} deg"
+        with self._op_lock:
+            epoch = self._begin()
+            try:
+                self._finish(self._submit(Command(_GRIP, {"S": float(angle_deg)}), epoch=epoch), epoch)
+                self._settle(self._settings.grip_settle_s, epoch)
+            except ReplyTimeoutError:
+                logger.error("%s: no reply in time, emergency stop", label)
+                self._best_effort_estop()
+                raise
+            except CommanderError as exc:
+                logger.error("%s stopped: %s", label, exc)
+                raise
+            logger.info("%s done", label)
+
+    def stop_z(self) -> None:
+        """``ZSTOP`` now, from any thread (the Manual tab's Z stop): brake Z where it is. Not behind the operation lock.
+
+        The firmware cancels the ``done`` of the ZUP / ZDOWN that was running (SPEC 5.1). So, BEFORE ZSTOP is sent, the Commander
+        stops waiting for it: a ZUP / ZDOWN that was acknowledged loses its wait, one that was not answered yet is marked so its
+        late ``ok`` does not leave a done owed, and the operation that waits (a Z jog) ends with :class:`OperationAbortedError`
+        at its next wait instead of hanging until the done timeout. When no Z move is in flight, nothing is aborted: a joint move
+        that is running is none of ZSTOP's business and keeps going.
+
+        Z is left wherever it stopped (``MID``): raising it is the safe next step, and lowering needs the homed arm as always.
+
+        Raises:
+            NotReadyError / ReplyTimeoutError: ZSTOP could not be sent or was not answered (the waiting Z jog is ended anyway).
+            CommandFailedError: the ESP32 refused it.
+        """
+        with self._cond:
+            z_in_flight = [r for r in self._done_fifo if r.command.name in (_ZUP, _ZDOWN)]
+            z_in_flight += [r for r in self._requests.values() if not r.answered and r.command.name in (_ZUP, _ZDOWN)]
+            for request in z_in_flight:
+                request.dead = True
+                request.done_cancelled = True
+            stopped = {id(r) for r in z_in_flight}
+            self._done_fifo = deque(r for r in self._done_fifo if id(r) not in stopped)
+            if z_in_flight:
+                self._stop_cause = OperationAbortedError("the operation was ended by ZSTOP")
+                self._epoch += 1
+            epoch = self._epoch
+            self._cond.notify_all()
+        request = self._submit(Command(_ZSTOP, {}), urgent=True)
+        self._wait_ok(request, epoch)
+        self._forget(request)
+
+    def enable_drivers(self) -> None:
+        """``ENABLE`` the two joint drivers (the Manual tab), after a ``RESET`` when one is owed, as :meth:`home` does.
+
+        ENABLE does not restore the homing that a DISABLE or an alarm took (SPEC 5.1): the arm still needs :meth:`home` before
+        a joint moves. Needs the operation lock, so it waits for an operation that is running.
+
+        Raises:
+            NotReadyError / CommandFailedError / ReplyTimeoutError / RobotAlarmError: as for every command.
+        """
+        with self._op_lock:
+            epoch = self._begin()
+            try:
+                if self._needs_reset:
+                    self._finish(self._submit(Command(_RESET, {}), epoch=epoch), epoch)
+                    self._needs_reset = False
+                self._finish(self._submit(Command(_ENABLE, {}), epoch=epoch), epoch)
+            except ReplyTimeoutError:
+                logger.error("ENABLE: no reply in time, emergency stop")
+                self._best_effort_estop()
+                raise
+            except CommanderError as exc:
+                logger.error("ENABLE stopped: %s", exc)
+                raise
+            logger.info("drivers enabled")
 
     def emergency_stop(self) -> None:
         """ESTOP now, from any thread (the GUI button). Does not wait behind the in-flight window.
@@ -619,7 +994,7 @@ class RobotCommander:
             return None
         with self._op_lock:
             epoch = self._begin(require_homed=False)
-            request = self._finish(self._submit(command), epoch)
+            request = self._finish(self._submit(command, epoch=epoch), epoch)
             return request.data
 
     def disable_drivers(self) -> None:
@@ -681,7 +1056,7 @@ class RobotCommander:
             try:
                 self._check_start(start, epoch)
                 if accelerate and self._settings.acceleration is not None:
-                    self._finish(self._submit(Command(_ACCEL, {"S": self._settings.acceleration})), epoch)
+                    self._finish(self._submit(Command(_ACCEL, {"S": self._settings.acceleration}), epoch=epoch), epoch)
                 self._execute(plan, epoch)
             except ReplyTimeoutError:
                 logger.error("%s: no reply in time, emergency stop", label)
@@ -693,8 +1068,8 @@ class RobotCommander:
 
     def _check_start(self, start: tuple[float, float], epoch: int) -> None:
         """Drain the queue, then compare POS with the chain's first point and Z with TOP."""
-        self._finish(self._submit(Command(_WAIT, {})), epoch)
-        data = self._finish(self._submit(Command(_POS, {})), epoch).data
+        self._finish(self._submit(Command(_WAIT, {}), epoch=epoch), epoch)
+        data = self._finish(self._submit(Command(_POS, {}), epoch=epoch), epoch).data
         assert data is not None
         tolerance = self._settings.start_tolerance_deg
         for name, wanted in zip(("A", "B"), start):
@@ -713,7 +1088,7 @@ class RobotCommander:
             if item.kind is PlanKind.MOVE:
                 self._send_move(item.command, epoch)
                 continue
-            request = self._submit(item.command)
+            request = self._submit(item.command, epoch=epoch)
             self._wait_ok(request, epoch)
             if item.kind in (PlanKind.DRAIN, PlanKind.Z):
                 self._wait_done(request, epoch)
@@ -730,7 +1105,7 @@ class RobotCommander:
         """
         give_up_at = self._clock() + self._settings.queue_full_timeout_s
         while True:
-            request = self._submit(command)
+            request = self._submit(command, epoch=epoch)
             try:
                 self._wait_ok(request, epoch)
             except CommandFailedError as exc:
@@ -747,9 +1122,16 @@ class RobotCommander:
     # Sending and waiting
     # ------------------------------------------------------------------ #
 
-    def _submit(self, command: Command, *, urgent: bool = False) -> _Request:
+    def _submit(self, command: Command, *, urgent: bool = False, epoch: Optional[int] = None) -> _Request:
+        """Send ``command``. With ``epoch`` (every command of an operation passes it) nothing is sent when an alarm, or our own
+        DISABLE, came after the operation started: the firmware still accepts ZDOWN, ZUP and GRIP after SENSOR_FAULT, Z_TIMEOUT,
+        HB_TIMEOUT or DISABLE, so a chain that only noticed the alarm while waiting would otherwise go on with the next step.
+        The check and the registration of the request are one step under the lock; urgent commands (ESTOP, DISABLE, PING) pass no epoch.
+        """
         request = _Request(command, wants_done=COMMANDS[command.name].completion is Completion.DONE)
         with self._cond:
+            if epoch is not None and (alarm := self._alarm_since(epoch)) is not None:
+                raise alarm
             self._requests[id(command)] = request
         try:
             self._link.send(command, self._settings.send_timeout_s, urgent=urgent)
@@ -778,6 +1160,8 @@ class RobotCommander:
         return OperationAbortedError(str(cause))
 
     def _check_epoch(self, epoch: int) -> None:
+        """Raise what stopped the operation after ``epoch`` (an alarm or our DISABLE); the steps of a chain also reach this
+        through :meth:`_submit`, which refuses to send while the epoch has moved on."""
         with self._cond:
             if (alarm := self._alarm_since(epoch)) is not None:
                 raise alarm
@@ -795,8 +1179,24 @@ class RobotCommander:
                     raise ReplyTimeoutError(f"no {what} within {timeout_s:g} s")
                 self._cond.wait(min(remaining, self._clock_poll_s))
 
+    def _abandon(self, request: _Request) -> None:
+        """Forget a request whose wait ended in a timeout, an alarm or our DISABLE.
+
+        Left in ``_requests`` it leaks; left in ``_done_fifo`` (a HOME that timed out waiting for its done) it would take the
+        done of the retry, which then waits for ever."""
+        with self._cond:
+            self._requests.pop(id(request.command), None)
+            try:
+                self._done_fifo.remove(request)
+            except ValueError:
+                pass
+
     def _wait_ok(self, request: _Request, epoch: int) -> _Request:
-        self._wait_for(lambda: request.answered, self._settings.reply_timeout_s, epoch, f"reply to {request.command.name}")
+        try:
+            self._wait_for(lambda: request.answered, self._settings.reply_timeout_s, epoch, f"reply to {request.command.name}")
+        except CommanderError:
+            self._abandon(request)
+            raise
         if request.error is not None:
             self._forget(request)
             if request.error is ErrorCode.DRIVERS_DISABLED:
@@ -806,7 +1206,11 @@ class RobotCommander:
         return request
 
     def _wait_done(self, request: _Request, epoch: int) -> None:
-        self._wait_for(lambda: request.finished, self._settings.done_timeout_s, epoch, f"done after {request.command.name}")
+        try:
+            self._wait_for(lambda: request.finished, self._settings.done_timeout_s, epoch, f"done after {request.command.name}")
+        except CommanderError:
+            self._abandon(request)
+            raise
 
     def _finish(self, request: _Request, epoch: int) -> _Request:
         """Wait for the ok and, when the command has one, for the done."""
@@ -886,6 +1290,8 @@ class RobotCommander:
                 self._abort_operations(RobotAlarmError(AlarmCode.ESTOP.value, f"undeclared alarm {message.alarm_code!r}"))
         elif isinstance(message, Disconnected):
             self._on_disconnected(message)
+        elif isinstance(message, Desynced):
+            self._on_desynced(message)
         elif isinstance(message, Connected) and message.reconnected:
             logger.warning("serial link is back: homing is required before the robot moves again")
             with self._cond:
@@ -906,7 +1312,12 @@ class RobotCommander:
                     if request.dead:
                         # Sent before our DISABLE and answered after it. A WAIT or HOME loses its done (SPEC 5.1); the
                         # done of an accepted ZUP / ZDOWN still comes and must not be taken for a later command's.
-                        if request.wants_done and isinstance(response, Ok) and request.command.name in (_ZUP, _ZDOWN):
+                        if (
+                            request.wants_done
+                            and isinstance(response, Ok)
+                            and request.command.name in (_ZUP, _ZDOWN)
+                            and not request.done_cancelled  # ZSTOP does cancel the done of a Z move (SPEC 5.1)
+                        ):
                             self._stale_z_dones += 1
                     elif request.wants_done:
                         self._done_fifo.append(request)
@@ -935,6 +1346,22 @@ class RobotCommander:
             self._stale_z_dones = 0  # the link is gone: no done will come
         self._raise_alarm(AlarmCode.HB_TIMEOUT.value, f"serial link lost: {message.reason}")
 
+    def _on_desynced(self, message: Desynced) -> None:
+        """The link lost track of which reply belongs to which command (a lost or damaged line).
+
+        What was in flight has an unknown outcome (a MOVE may or may not be queued, a Z move may be running), and a chain that
+        went on would act on answers that may belong to other commands. So: forget every request, stop the machine with an ESTOP
+        (its ``!alarm:ESTOP`` reply cannot be confused with anything), then raise the alarm, which releases the chain and makes
+        homing mandatory, as for a lost link. The link itself re-aligns and refuses every other command until it has.
+        """
+        logger.critical("serial link out of sync (%s): emergency stop, homing required", message.reason)
+        with self._cond:
+            self._requests.clear()
+            self._done_fifo.clear()
+            self._stale_z_dones = 0
+        self._best_effort_estop()
+        self._raise_alarm(AlarmCode.ESTOP.value, f"serial link out of sync: {message.reason}")
+
     # ------------------------------------------------------------------ #
     # Alarms
     # ------------------------------------------------------------------ #
@@ -942,6 +1369,19 @@ class RobotCommander:
     def _raise_alarm(self, code: str, detail: str) -> None:
         """Publish the alarm to the FSM FIRST, then release whoever waits for the chain."""
         error = RobotAlarmError(code, detail)
+        with self._cond:
+            independent = code == AlarmCode.SENSOR_FAULT.value and not self._homed and not self._homing
+            if independent:
+                # Not homed and no HOME: the firmware latches and reports the fault but stops nothing (SPEC 5.1, JOG), so the manual
+                # control goes on. HOME stays refused until a RESET clears the fault, which home() sends first.
+                self._last_alarm = error
+                self._needs_reset = True
+        if independent:
+            logger.warning("ALARM %s (%s) while not homed: the manual jog is not stopped; HOME needs working sensors", code, detail or "no detail")
+            self.alarms_published.append(code)
+            if self._bus is not None:
+                publish_alarm(self._bus, code)
+            return
         logger.error("ALARM %s (%s)", code, detail or "no detail")
         with self._cond:  # the state first, so a bus listener that looks at the Commander sees the alarm
             self._last_alarm = error

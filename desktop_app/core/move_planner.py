@@ -48,6 +48,7 @@ from typing import Mapping, Optional, Sequence, Union
 import chess
 
 from desktop_app.core.game_state import MoveRecord, MoveSource
+from desktop_app.kinematics.correction_map import CorrectionMap
 from desktop_app.kinematics.dimension import BoardGeometry, Workspace, Zones
 from desktop_app.kinematics.five_bar import KinematicsError, Point
 from desktop_app.kinematics.trajectory import Trajectory, first_joint_limit_violation, straight_line
@@ -171,11 +172,15 @@ def reserve_slots_from_settings(config: Optional[Settings] = None) -> tuple[Rese
 # --------------------------------------------------------------------------- #
 
 
+PARK_TARGET = "park"  # the name of the park position as the target of a hover leg (``MovePlanner.plan_hover``)
+
+
 class LocationKind(str, Enum):
     SQUARE = "square"
     CAPTURE_SLOT = "capture_slot"
     RESERVE_SLOT = "reserve_slot"
     PARK = "park"
+    ARM = "arm"  # where the arm stands now (the start of a hover leg, not a place a piece goes to)
 
 
 @dataclass(frozen=True)
@@ -325,15 +330,19 @@ class ZoneInventory:
 
         (Pieces captured by the human are handled by the human and never reach the capture zone.)
         """
-        capture_used = 0
-        reserve_used: frozenset[int] = frozenset()
+        return cls().applying(history, reserve_pieces)
+
+    def applying(self, history: Sequence[MoveRecord], reserve_pieces: Sequence[chess.PieceType]) -> "ZoneInventory":
+        """This inventory after the ENGINE moves of ``history`` (committed moves the inventory has not counted yet)."""
+        capture_used = self.capture_used
+        reserve_used = self.reserve_used
         for record in history:
             if record.source is not MoveSource.ENGINE:
                 continue
             capture_used += (1 if record.captured is not None else 0) + (1 if record.promotion is not None else 0)
             if record.promotion is not None:
                 reserve_used = reserve_used | {choose_reserve_slot(reserve_pieces, reserve_used, record.promotion)}
-        return cls(capture_used=capture_used, reserve_used=reserve_used)
+        return ZoneInventory(capture_used=capture_used, reserve_used=reserve_used)
 
 
 # --------------------------------------------------------------------------- #
@@ -361,6 +370,8 @@ class MovePlanner:
             Required when the reserve zone is defined. Each item is a :class:`ReserveSlot`, or a
             bare piece type, which counts as a PLACEHOLDER slot.
         ds: maximum straight-line segment length in mm (default: motion.trajectory_step_mm of the settings).
+        correction_map: measured offsets of the square centres (SPEC 6.5), added to every pick and place on a square.
+            ``None`` plans the geometry as it is; the map is read at every plan, so a change applies to the next chain.
     """
 
     def __init__(
@@ -373,8 +384,10 @@ class MovePlanner:
         reserve_pieces: Optional[Sequence[Union[chess.PieceType, ReserveSlot]]] = None,
         ds: Optional[float] = None,
         joint_limits: Optional[JointLimitsConfig] = None,
+        correction_map: Optional[CorrectionMap] = None,
     ) -> None:
         self._joint_limits = joint_limits if joint_limits is not None else get_settings().motion.joint_limits
+        self._correction_map = correction_map
         self._workspace = workspace
         self._geometry = geometry
         self._zones = zones
@@ -394,6 +407,10 @@ class MovePlanner:
         for piece_type in self._reserve_pieces:
             if piece_type not in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
                 raise MovePlanError(f"a reserve slot cannot hold {chess.piece_name(piece_type)}: only promotion pieces")
+
+    @property
+    def correction_map(self) -> Optional[CorrectionMap]:
+        return self._correction_map
 
     @property
     def reserve_pieces(self) -> tuple[chess.PieceType, ...]:
@@ -440,6 +457,69 @@ class MovePlanner:
             raise
         except KinematicsError as exc:  # TrajectoryError, ZoneNotDefinedError, ...
             raise MovePlanError(f"cannot plan {move.uci()}: {exc}") from exc
+
+    def measure_offset(self, joints_deg: tuple[float, float], square: str) -> tuple[float, float, float, float]:
+        """Where the gripper is for the commanded joint angles, and the offset that makes ``square`` aim there.
+
+        Returns ``(x, y, dx, dy)``: the point in the robot frame (forward kinematics) and the point minus the GEOMETRIC centre of
+        the square (the saved offset is not involved: the result replaces it).
+
+        Raises:
+            MovePlanError: ``square`` is not a square name, or the angles give no point.
+        """
+        try:
+            index = chess.parse_square(square)
+        except ValueError as exc:
+            raise MovePlanError(f"{square!r} is not a square") from exc
+        try:
+            x, y = self._workspace.point_at(float(joints_deg[0]), float(joints_deg[1]))
+            cx, cy = self._geometry.square_center(chess.square_file(index), chess.square_rank(index))
+        except KinematicsError as exc:
+            raise MovePlanError(f"cannot measure {square}: {exc}") from exc
+        return float(x), float(y), float(x) - cx, float(y) - cy
+
+    def plan_hover(self, start_joints_deg: tuple[float, float], target: str, dx: float = 0.0, dy: float = 0.0) -> MoveStep:
+        """One straight leg, Z at TOP, from where the arm stands to ``target`` (no piece is touched).
+
+        This is how the operator measures the CorrectionMap (Maintenance and Calibration tabs): the gripper is taken over a square
+        and nudged until it stands over the true centre. ``target`` is a square name (``"e4"``) or ``PARK_TARGET``. For a square the
+        point is its GEOMETRIC centre plus ``(dx, dy)``: the offset stored in the correction map is deliberately not added, because
+        the operator is measuring what that offset has to be. ``dx`` and ``dy`` stay within ``correction_map.max_offset_mm`` (the
+        bound of the map); the park point takes no offset.
+
+        Every point of the leg is checked like the legs of a chain (workspace, singularity margin, joint limits).
+
+        Raises:
+            MovePlanError: unknown target, an offset over the bound, or a point that is not usable. Nothing is returned.
+        """
+        try:
+            alpha, beta = (float(start_joints_deg[0]), float(start_joints_deg[1]))
+            start = Location(LocationKind.ARM, "arm", self._workspace.point_at(alpha, beta))
+            end = self._hover_target(target, dx, dy)
+            self._check(end)
+            return self._leg(start, end)
+        except MovePlanError:
+            raise
+        except KinematicsError as exc:
+            raise MovePlanError(f"cannot hover to {target}: {exc}") from exc
+
+    def _hover_target(self, target: str, dx: float, dy: float) -> Location:
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (dx, dy)):
+            raise MovePlanError(f"the offset of a hover must be two finite numbers, got ({dx!r}, {dy!r})")
+        if target == PARK_TARGET:
+            if dx != 0 or dy != 0:
+                raise MovePlanError("the park position takes no offset")
+            return Location(LocationKind.PARK, PARK_TARGET, self._zones.park_position)
+        try:
+            square = chess.parse_square(target)
+        except ValueError as exc:
+            raise MovePlanError(f"{target!r} is neither a square nor {PARK_TARGET!r}") from exc
+        if self._correction_map is not None:
+            limit = self._correction_map.max_offset_mm
+            if abs(dx) > limit or abs(dy) > limit:
+                raise MovePlanError(f"an offset of ({dx:g}, {dy:g}) mm is over the limit of {limit:g} mm (correction_map.max_offset_mm)")
+        x, y = self._geometry.square_center(chess.square_file(square), chess.square_rank(square))
+        return Location(LocationKind.SQUARE, target, (x + dx, y + dy))
 
     # ------------------------------------------------------------------ #
 
@@ -505,8 +585,11 @@ class MovePlanner:
         return MoveStep(target=end, trajectory=trajectory)
 
     def _square(self, square: chess.Square) -> Location:
+        name = chess.square_name(square)
         xy = self._geometry.square_center(chess.square_file(square), chess.square_rank(square))
-        return Location(LocationKind.SQUARE, chess.square_name(square), xy)
+        if self._correction_map is not None:
+            xy = self._correction_map.apply(name, xy)  # the measured offset of this square (SPEC 6.5); (0, 0) when none
+        return Location(LocationKind.SQUARE, name, xy)
 
     def _capture_slot(self, index: int) -> Location:
         return Location(LocationKind.CAPTURE_SLOT, f"capture_slot[{index}]", self._zones.capture_zone[index])

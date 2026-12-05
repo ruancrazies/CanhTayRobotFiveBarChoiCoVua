@@ -39,8 +39,10 @@ Interpretations the SPEC does not spell out (reported in the phase 3 summary):
   LIMIT_Z is an emergency stop too (SPEC 10.2: "stop at once if triggered by ... LIMIT_Z"), and
   answers with ``!alarm:LIMIT_Z`` only.
 * A Z command while Z is moving replaces the running one (its ``done`` is never sent).
+* The Z-joint interlock (SPEC 5.2, check 5): a MOVE is ``error:4`` unless Z is at TOP and no Z move runs, and a ZDOWN is
+  ``error:4`` while a MOVE is queued or running (the firmware core refuses the same way).
 * ``violations`` records misuse the firmware would not refuse but the Commander must never do:
-  a Z move while the joints are moving, or ``GRIP`` while Z is not at BOTTOM.
+  a ZUP while the joints are moving, or ``GRIP`` while Z is not at BOTTOM.
 """
 
 from __future__ import annotations
@@ -95,6 +97,7 @@ class SimConfig:
     max_accel_deg_s2: Optional[float]  # ACCEL S above it is error:2; None: no ceiling is modelled (motion.max_accel_deg_s2)
     servo_angle_range_deg: tuple[float, float]  # GRIP S outside it is error:2 (electrical.servo.angle_min_deg / angle_max_deg)
     bench_move_without_homing: bool  # BENCH ONLY: a MOVE needs no homed flag (motion.bench_move_without_homing)
+    jog_max_step_deg: Optional[float]  # the largest step of one JOG; None = every JOG is error:2 (motion.jog_max_step_deg)
     sensors_enabled: bool  # false = BENCH ONLY, the ADS1115 is never read: no SENSOR_FAULT, SA and SB are 0 (electrical.ads1115.enabled)
     initial_z: ZState  # simulator.initial_z
     firmware_version: str  # simulator.firmware_version
@@ -182,6 +185,7 @@ class SimConfig:
             max_accel_deg_s2=cfg.motion.max_accel_deg_s2,
             servo_angle_range_deg=(cfg.electrical.servo.angle_min_deg, cfg.electrical.servo.angle_max_deg),
             bench_move_without_homing=cfg.motion.bench_move_without_homing,
+            jog_max_step_deg=cfg.motion.jog_max_step_deg,
             sensors_enabled=cfg.electrical.ads1115.enabled,
             initial_z=ZState(sim.initial_z),
             firmware_version=sim.firmware_version,
@@ -253,6 +257,7 @@ def _reached(now: float, moment: float) -> bool:
 _ALWAYS_ALLOWED_IN_ESTOP = frozenset(ACCEPTED_IN_ESTOP)
 _HOME, _ZUP, _ZDOWN = CommandName.HOME.value, CommandName.ZUP.value, CommandName.ZDOWN.value
 _MOVE = CommandName.MOVE.value
+_JOG = CommandName.JOG.value
 
 
 class Esp32Simulator:
@@ -546,7 +551,7 @@ class Esp32Simulator:
         return want_z, want_joints
 
     def _needs_joint_drivers(self, command: Command) -> bool:
-        if command.name == _MOVE:
+        if command.name in (_MOVE, _JOG):
             return True
         return command.name == _HOME and self._wants(command)[1]
 
@@ -558,6 +563,19 @@ class Esp32Simulator:
             return not low <= float(command.params["S"]) <= high
         if command.name == CommandName.ACCEL.value:
             return config.max_accel_deg_s2 is not None and float(command.params["S"]) > config.max_accel_deg_s2
+        if command.name == _JOG:
+            # Each step under the cap and F under the ceiling; the soft limits on the target only when homed (firmware: in_range).
+            cap = config.jog_max_step_deg
+            steps = (float(command.params["A"]), float(command.params["B"]))
+            if cap is None or any(abs(step) > cap for step in steps):
+                return True
+            if config.max_speed_deg_s is not None and float(command.params["F"]) > config.max_speed_deg_s:
+                return True
+            limits = config.joint_limits_deg
+            if limits is None or not self.homed:
+                return False
+            a, b = self._jog_target(command, _now)
+            return not (limits[0][0] <= a <= limits[0][1] and limits[1][0] <= b <= limits[1][1])
         if command.name != _MOVE:
             return False
         if config.max_speed_deg_s is not None and float(command.params["F"]) > config.max_speed_deg_s:
@@ -577,7 +595,14 @@ class Esp32Simulator:
     def _gate_not_homed(self, command: Command, now: float) -> bool:
         if command.name == _MOVE:
             homing_missing = not self.homed and not self.config.bench_move_without_homing  # BENCH ONLY skips this part
+            # The Z-joint interlock (firmware: CommandProcessor::z_at_top_and_still): Z at TOP and no Z move running or waiting
+            # out a reversal. The debounced TOP stays true for a moment after Z has started down, so the position alone is not enough.
             return homing_missing or self._z_state(now) is not ZState.TOP or self._z_move is not None or self._home_job is not None
+        if command.name == _JOG:
+            # No homing and no sensor needed; the Z-joint interlock, no HOME running, and idle joints (a JOG never queues).
+            return self._z_state(now) is not ZState.TOP or self._z_move is not None or self._home_job is not None or self.joints_moving
+        if command.name == _ZDOWN:
+            return self.joints_moving  # the other half of the interlock: Z never goes down while a MOVE is queued or running
         if command.name == _HOME:
             want_z, want_joints = self._wants(command)
             if want_joints and not want_z and self._z_state(now) is not ZState.TOP:
@@ -647,6 +672,17 @@ class Esp32Simulator:
     def _cmd_move(self, command: Command, now: float) -> None:
         a, b, speed = (float(command.params[key]) for key in ("A", "B", "F"))
         self._queue.append((a, b, speed))
+        self._ok()
+        self._tick(now)
+
+    def _jog_target(self, command: Command, now: float) -> tuple[float, float]:
+        a, b = self._joint_now(now)
+        return a + float(command.params["A"]), b + float(command.params["B"])
+
+    def _cmd_jog(self, command: Command, now: float) -> None:
+        """The relative manual move: the MOVE to where the joints stand plus (A, B); the gates made sure they are idle."""
+        a, b = self._jog_target(command, now)
+        self._queue.append((a, b, float(command.params["F"])))
         self._ok()
         self._tick(now)
 
@@ -878,9 +914,10 @@ class Esp32Simulator:
     def inject_sensor_fault(self) -> None:
         """An AS5600 reading is out of range, or the ADS1115 stops answering (SPEC 4.3).
 
-        A controlled stop, not an ESTOP: the joints decelerate and the queue is dropped, Z is braked, the drivers stay
-        enabled, homing is mandatory, and ``!alarm:SENSOR_FAULT`` is sent once. A second injection while the alarm is
-        latched does nothing, as in the firmware. RESET clears it.
+        With the arm homed or a HOME running: a controlled stop, not an ESTOP: the joints decelerate and the queue is dropped, Z
+        is braked, the drivers stay enabled, homing is mandatory, and ``!alarm:SENSOR_FAULT`` is sent once. With the arm not homed
+        and no HOME, nothing depends on the sensors (only a JOG can move the joints): the fault is latched and reported, and
+        nothing is stopped. A second injection while the alarm is latched does nothing, as in the firmware. RESET clears it.
 
         Raises:
             RuntimeError: the sensors are disabled (electrical.ads1115.enabled is false), so they cannot fail.
@@ -891,8 +928,9 @@ class Esp32Simulator:
             if self._sensor_fault:
                 return
             now = self._clock()
-            self._clear_motion(now)
-            self._freeze_z(now)
+            if self.homed or self._home_job is not None:
+                self._clear_motion(now)
+                self._freeze_z(now)
             self._homed_z = self._homed_joints = False
             self._sensor_fault = True
             self._latch(AlarmCode.SENSOR_FAULT)

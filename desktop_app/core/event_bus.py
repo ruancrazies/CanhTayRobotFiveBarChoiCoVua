@@ -98,7 +98,7 @@ class Subscription:
             self._active = False
         try:
             self._channel.emitted.disconnect(self._target)
-        except (RuntimeError, TypeError):
+        except (RuntimeError, TypeError, SystemError):
             logger.debug("Subscription target was already disconnected")
         if self._relay is not None:
             try:

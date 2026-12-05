@@ -1,0 +1,17 @@
+# The 14 classes of the piece detector, in the exact order of docs/SPEC.md section 8.2 (the order of the trained model):
+# white P N B R Q K, black p n b r q k (python-chess symbols), then the two classes of the veto mechanism.
+names:
+  0: P
+  1: N
+  2: B
+  3: R
+  4: Q
+  5: K
+  6: p
+  7: n
+  8: b
+  9: r
+  10: q
+  11: k
+  12: hand
+  13: robot_gripper

@@ -33,24 +33,18 @@ assumed:
   - electrical.tb6600.joint1_dir_high_counts_up
   - electrical.tb6600.joint2_dir_high_counts_up
   - electrical.z_axis.full_travel_ms
-  - electrical.z_axis.ledc_channel
-  - electrical.z_axis.pwm_resolution_bits
-  - electrical.z_axis.duty_start_percent
-  - electrical.z_axis.duty_peak_percent
-  - electrical.z_axis.duty_ramp_ms
-  - electrical.z_axis.duty_eased_percent
+  - electrical.z_axis.raise_dir_high
+  - electrical.z_axis.speed_steps_s
+  - electrical.z_axis.eased_speed_steps_s
+  - electrical.z_axis.home_speed_steps_s
+  - electrical.z_axis.accel_steps_s2
   - electrical.z_axis.ease_after_travel_percent
   - electrical.z_axis.reverse_settle_ms
-  - electrical.z_axis.home_duty_percent
   - electrical.z_axis.home_timeout_factor
   - electrical.servo.ledc_channel
-  - electrical.servo.pwm_resolution_bits
   - electrical.servo.pulse_at_0_deg_us
-  - electrical.servo.pulse_at_180_deg_us
   - electrical.servo.angle_min_deg
   - electrical.servo.angle_max_deg
-  - electrical.ads1115.data_rate_sps
-  - electrical.ads1115.i2c_clock_hz
   - electrical.ads1115.i2c_timeout_ms
   - electrical.ads1115.no_answer_fault_ms
   - electrical.as5600.joint1_alpha_k
@@ -63,11 +57,13 @@ assumed:
   - motion.max_accel_deg_s2
   - motion.direction_change_delay_us
   - motion.step_loss_threshold_deg
+  - motion.home_joints_timeout_ms
   - motion.joint_limits.alpha_min_deg
   - motion.joint_limits.alpha_max_deg
   - motion.joint_limits.beta_min_deg
   - motion.joint_limits.beta_max_deg
   - commander.move_speed_deg_s
+  - commander.jog_speed_deg_s
   - commander.acceleration_deg_s2
   - commander.ping_interval_ms
   - commander.grip_settle_ms
@@ -77,6 +73,7 @@ assumed:
   - commander.send_timeout_ms
   - commander.queue_retry_ms
   - commander.queue_full_timeout_ms
+  - link.reply_timeout_ms
   - link.write_timeout_ms
   - grasp.open_deg
   - grasp.close_deg.P
@@ -92,6 +89,37 @@ assumed:
   - layout.park.x_mm
   - layout.park.y_mm
   - layout.reserve_pieces
+  - correction_map.max_offset_mm
+  - correction_map.learn_gain
+  - vision.camera.device_index
+  - vision.camera.frame_width_px
+  - vision.camera.frame_height_px
+  - vision.camera.fps_hz
+  - vision.camera.lost_frame_timeout_ms
+  - vision.camera.reopen_interval_ms
+  - vision.camera.lock_after_frames
+  - vision.camera.exposure
+  - vision.camera.white_balance_temperature
+  - vision.camera.focus
+  - vision.calibration.corner_margin_squares
+  - vision.calibration.intrinsics.pattern_columns
+  - vision.calibration.intrinsics.pattern_rows
+  - vision.calibration.intrinsics.square_mm
+  - vision.calibration.intrinsics.min_poses
+  - vision.calibration.intrinsics.min_pose_change_px
+  - vision.calibration.intrinsics.max_rms_px
+  - vision.yolo.model_file
+  - vision.yolo.min_confidence
+  - vision.yolo.trusted_confidence
+  - vision.fallback.warp_square_px
+  - vision.fallback.center_crop_percent
+  - vision.fallback.occupied_min_difference
+  - vision.fallback.white_min_brightness
+  - vision.move_detector.max_mismatch_squares
+  - vision.move_detector.min_trusted_squares
+  - vision.move_detector.score_margin_squares
+  - vision.move_detector.stable_frames
+  - vision.move_detector.no_match_warn_ms
 
 # ---- Geometry and drive (SPEC 4.1) -------------------------------------------------------------------------------
 geometry:
@@ -137,17 +165,22 @@ pins:
     # TB6600 #2 PUL-
     pul: 33
   z_motor:
-    # L298 ENA: Z motor PWM
-    pwm: 4
-    # L298 IN1: raise direction
-    in1_raise: 18
-    # L298 IN2: lower direction
-    in2_lower: 19
+    # A4988 EN of the Z stepper (LOW = driver on)
+    en: 4
+    # A4988 STEP of the Z stepper
+    step: 18
+    # A4988 DIR of the Z stepper
+    dir: 19
   i2c:
-    # ADS1115 SDA
+    # AS5600 #1 (alpha) SDA (ESP32 bus Wire)
     sda: 21
-    # ADS1115 SCL
+    # AS5600 #1 (alpha) SCL
     scl: 22
+  i2c2:
+    # AS5600 #2 (beta) SDA (ESP32 bus Wire1; the pin printed RX2)
+    sda: 16
+    # AS5600 #2 (beta) SCL (the pin printed TX2)
+    scl: 17
   # SG90 gripper servo PWM
   servo_pwm: 32
   # limit switch #1 (TOP): input only, external pull-down
@@ -176,9 +209,10 @@ electrical:
     low_active_enables_stepper: false
     # FastAccelStepper setAutoEnable(auto_enable)
     auto_enable: false
-    # joint 1 (alpha): true = DIR GPIO HIGH makes the step count (and the angle) go up; wrong polarity turns the joint the wrong way
+    # joint 1 (alpha, q1): true = the "+" steps (DIR- LOW) turn the joint clockwise seen from above (the angle goes down); false = counter-clockwise.
+    # The wrong value turns the joint the wrong way. false: both encoders grow clockwise (seen by the operator) and shrink with "+" steps (measured 2026-12-02)
     joint1_dir_high_counts_up: true
-    # joint 2 (beta): true = DIR GPIO HIGH makes the step count (and the angle) go up
+    # joint 2 (beta, q2): the same rule as joint 1
     joint2_dir_high_counts_up: true
   limit_switches:
     # normally closed contact: COM to 3V3, NC to the signal pin (a broken wire reads as actuated)
@@ -197,6 +231,8 @@ electrical:
     debounce_max_ms: 10
     # debounce window the firmware uses (SPEC 4.3: 5 to 10 ms)
     debounce_ms: 8
+  # NOTE: the ADS1115 was removed. firmware/src/main.cpp reads each AS5600 over its own I2C bus (pins.i2c and pins.i2c2) and uses
+  # none of the keys of ads1115 and as5600 below; they stay because the older chessrobot code still checks that they exist.
   ads1115:
     # I2C address (ADDR pin tied to GND = 0x48)
     address: 0x48
@@ -208,8 +244,8 @@ electrical:
     # joints is error:4 (it needs the AS5600 angles). Use it to bring up the joints, Z and the servo before the sensors are
     # wired. true is the SPEC behaviour.
     enabled: true
-    # conversion rate of the single-shot reads; one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second
-    data_rate_sps: 128
+    # conversion rate of the single-shot reads (860 as in the bench test); one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second
+    data_rate_sps: 860
     # I2C clock (D21 SDA, D22 SCL)
     i2c_clock_hz: 100000
     # longest a single I2C transaction may block the loop (the Wire timeout); keep it far below no_answer_fault_ms
@@ -246,43 +282,39 @@ electrical:
     joint1_alpha_b_deg: 0.0
     # AS5600 #2 (beta): theta = k * r * 360 + b (same rule as alpha)
     joint2_beta_k: 1.0
-    # AS5600 #2 (beta): the offset b of theta = k * r * 360 + b
-    joint2_beta_b_deg: 0.0
+    # AS5600 #2 (beta): the offset b of theta = k * r * 360 + b. The sensor reads inside one turn, (b, b + 360) for k = 1, so b
+    # must put the whole joint range (motion.joint_limits, plus system_error_deg) inside that window: beta goes down to -19.3 deg,
+    # which b = 0 would read as ~341 deg. The loader refuses a b, k that does not cover the limits. Placeholder until calibrated.
+    joint2_beta_b_deg: -135.0
     # how many complete scans (A0, A1, A2) are averaged into one reading; a reading is published every this many scans
     average_samples: 8
   z_axis:
-    # Z motor driver
-    driver: L298
-    # Z motor PWM frequency (about 10 kHz)
-    pwm_frequency_hz: 10000
+    # Z motor driver: Nema17 stepper on an A4988 (firmware stepper 3, "ST 3"); the firmware stops Z on the TOP / BOTTOM switch itself
+    driver: A4988
+    # full steps per turn of the Z Nema17
+    full_steps_per_rev: 200
+    # A4988 microstepping set by MS1 / MS2 / MS3 (all three at 3V3 = 16)
+    microstepping: 16
+    # DIR level that RAISES Z (toward the TOP switch); sent to the firmware as "ST 3 FWD". Flip it if "Nâng Z" lowers Z (no reflash needed)
+    raise_dir_high: true
+    # Z speed of a ZUP / ZDOWN move (firmware limit 8000 steps/s)
+    speed_steps_s: 3200
+    # Z speed near the end of a move (eased, so the carriage meets the limit switch gently)
+    eased_speed_steps_s: 800
+    # Z speed while homing raises Z to the top switch ("raise slowly")
+    home_speed_steps_s: 1600
+    # Z acceleration and deceleration
+    accel_steps_s2: 8000
     # per-move Z timeout = this factor x the full-travel time
     timeout_factor: 1.5
-    # full Z travel time TOP <-> BOTTOM, measured at assembly (SPEC 13); null = not measured yet
+    # full Z travel time TOP <-> BOTTOM at speed_steps_s, measured at assembly (SPEC 13; the automatic hardware test prints it); null = not measured yet
     full_travel_ms: 5000
-    # PWM resolution of the Z motor LEDC channel
-    pwm_resolution_bits: 8
-    # LEDC channel of the Z motor PWM (must use a different timer than the servo: channel c uses timer (c / 2) % 4)
-    ledc_channel: 0
-    # Z motor duty at the start of a move, in percent of full PWM; the duty ramps from here to duty_peak_percent
-    duty_start_percent: 40
-    # Z motor duty at the end of the ramp, in percent of full PWM
-    duty_peak_percent: 70
-    # time the duty takes to ramp from duty_start_percent to duty_peak_percent
-    duty_ramp_ms: 500
-    # Z motor duty near the end of the travel (eased, so the carriage meets the limit switch gently), in percent
-    duty_eased_percent: 40
-    # the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent
+    # the speed drops to eased_speed_steps_s once a move has run this share of full_travel_ms, in percent
     ease_after_travel_percent: 80
-    # THE Z REVERSAL RULE (ZUP, ZDOWN and the Z part of HOME): a Z command that arrives while Z moves the other way first brakes Z
-    # (ENA fully on, IN1 equal IN2) and waits this long before the motor is driven the other way (the motor and the carriage must
-    # stand still before the L298 reverses it); 0 = reverse at once. The ramp and the timeout of the new move start with the motor
+    # a Z move against the running one first stops Z and waits this long before it turns the other way; 0 = reverse at once
     reverse_settle_ms: 100
-    # Z motor duty while HOME raises Z to the top switch ("raise slowly"), in percent of full PWM: constant, no ramp, no easing
-    home_duty_percent: 35
-    # HOME's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT
+    # homing's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT
     home_timeout_factor: 3.0
-    # level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW
-    motor_pins_boot_level: LOW
   servo:
     # gripper servo model
     model: SG90
@@ -291,13 +323,13 @@ electrical:
     # pulse width at 0 degrees (the lower pulse limit: the servo is never driven with a shorter pulse)
     pulse_at_0_deg_us: 500
     # pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse)
-    pulse_at_180_deg_us: 2500
+    pulse_at_180_deg_us: 2400
     # smallest GRIP angle the firmware accepts (a GRIP below it is error:2); the gripper may hit its mechanical stop before 0
     angle_min_deg: 0.0
     # largest GRIP angle the firmware accepts (a GRIP above it is error:2); the gripper may hit its mechanical stop before 180
     angle_max_deg: 180.0
     # PWM resolution of the servo LEDC channel
-    pwm_resolution_bits: 16
+    pwm_resolution_bits: 14
     # LEDC channel of the servo PWM (must use a different timer than the Z motor)
     ledc_channel: 2
     # the servo has its own 5 V supply
@@ -330,21 +362,26 @@ timeouts:
 
 # ---- Motion limits and trajectory (SPEC 6 and 10.2) ----------------------------------------------------------------
 motion:
-  # maximum joint speed (SPEC 13); a MOVE with a larger F is error:2; null = not decided (every MOVE is then error:2)
-  max_speed_deg_s: 30.0
+  # maximum joint speed (SPEC 13); a MOVE with a larger F is error:2; null = not decided (every MOVE is then error:2).
+  # 900 = 8000 steps/s of the bench test firmware (its 20 kHz timer limit) at 3200 steps/rev; a ceiling, not the speed the robot runs at (commander.*)
+  max_speed_deg_s: 900.0
   # maximum joint acceleration (SPEC 13); an ACCEL with a larger S is error:2; it is also the acceleration used before the
-  # first ACCEL; null = not decided (every MOVE and ACCEL is then error:2)
-  max_accel_deg_s2: 60.0
+  # first ACCEL; null = not decided (every MOVE and ACCEL is then error:2). 337.5 = the 3000 steps/s^2 default of the bench test
+  max_accel_deg_s2: 337.5
   # delay after a direction change, because the TB6600 DIR opto is slow (SPEC 10.2); null = not decided
   direction_change_delay_us: 20
   # lost-step threshold, "start at 3 degrees" (SPEC 13)
   step_loss_threshold_deg: 3.0
+  # The joint part of HOME (wait until both joints are at rest, then until the sensors publish a reading taken after that) gives up
+  # after this long, counted from the end of the Z part, and raises !alarm:SENSOR_FAULT (no done, not homed): without a limit a joint
+  # that never comes to rest, or a scanner that stalls, would leave HOME hanging for ever
+  home_joints_timeout_ms: 3000
   # longest segment of a straight-line trajectory (SPEC 6.3: default 2 mm)
   trajectory_step_mm: 2.0
   # smallest singularity margin mu allowed at every pick point and trajectory point (SPEC 6.2)
   singularity_margin_deg: 15.0
   # Soft limits (still assumed: the mechanical range is not measured). Derived from the exact joint angles of the 64 squares, the
-  # 15 capture slots, the 4 reserve slots and the park position (python -m tests.joint_range_support): they need alpha 82.03 to
+  # 15 capture slots, the 4 reserve slots and the park position (python tests/joint_range_support.py): they need alpha 82.03 to
   # 206.74 and beta -14.27 to 117.40, and each limit sits 5 degrees outside that, rounded outward to 0.1. A test fails when a
   # place or a straight leg between two places leaves them, so re-derive them when the layout or the geometry changes.
   joint_limits:
@@ -359,16 +396,22 @@ motion:
   # BENCH ONLY. true lets MOVE run without homing (only the homed part of check 4 of SPEC 5.2 is skipped; the Z-at-TOP part applies from stage 4b-2).
   # Use it to turn a joint by hand-sized steps before homing exists. false (the default) is the SPEC behaviour.
   bench_move_without_homing: false
+  # Largest step of one JOG (the relative manual move of the Manual tab, SPEC 5.1): it needs neither homing nor the AS5600 sensors, so
+  # before homing the soft limits cannot be checked and this cap is what keeps one button press small. Every gui.maintenance.jog_steps_deg
+  # must fit under it. null = every JOG is refused (error:2).
+  jog_max_step_deg: 10.0
 
 # ---- Firmware identity ---------------------------------------------------------------------------------------------
 firmware:
   # FW= of the INFO reply: one token, no spaces, no '='
-  version: "4b-s5"
+  version: "4b-s6"
 
 # ---- PC side: Robot Commander (SPEC 5.3, 6.4); null = no value yet, the Commander then refuses to be built ---------
 commander:
   # F of every MOVE
   move_speed_deg_s: 20.0
+  # F of a manual jog step (Maintenance tab); slow on purpose, and not above motion.max_speed_deg_s; null = jogging is refused
+  jog_speed_deg_s: 5.0
   # ACCEL S= sent before each chain; null = no ACCEL is sent
   acceleration_deg_s2: 40.0
   # PING interval (well below timeouts.heartbeat_timeout_ms)
@@ -376,17 +419,17 @@ commander:
   # the servo gives no feedback: wait this long after a GRIP
   grip_settle_ms: 400
   # how far the arm may be from the first point of a chain (the AS5600 is about +/- 1 degree)
-  start_tolerance_deg: null
+  start_tolerance_deg: 2.0
   # how long an ok may take
-  reply_timeout_ms: null
+  reply_timeout_ms: 2000
   # how long a done may take (HOME, ZUP, ZDOWN, WAIT): above the Z timeout
-  done_timeout_ms: null
+  done_timeout_ms: 20000
   # how long a send may wait for a free in-flight slot
-  send_timeout_ms: null
+  send_timeout_ms: 2000
   # pause before a MOVE refused with error:3 (queue full) is sent again
-  queue_retry_ms: null
+  queue_retry_ms: 50
   # give up (and stop the chain) when the queue stays full this long
-  queue_full_timeout_ms: null
+  queue_full_timeout_ms: 5000
   # waits wake this often to re-read the clock, so an injected clock can end them
   clock_poll_ms: 50
 
@@ -396,12 +439,16 @@ link:
   max_in_flight: 3
   # how often the reader thread looks at the stop flag
   read_poll_ms: 50
+  # how long the oldest unanswered command may wait for its ok / error before the link declares itself out of sync (replies are
+  # matched by order, so a lost reply would shift every later one): the link then drops what is in flight, the Commander stops
+  # the arm, and the link re-aligns itself with a probe (INFO) before it sends again. The same time bounds the probe.
+  reply_timeout_ms: 1000
   # write timeout of the real serial port; null = not decided
-  write_timeout_ms: null
+  write_timeout_ms: 500
   # pause between reconnect attempts; null = the link does not reconnect
-  reconnect_interval_ms: null
+  reconnect_interval_ms: 1000
   # reconnect attempts before giving up; null = retry forever (only used when reconnect_interval_ms is set)
-  reconnect_max_attempts: null
+  reconnect_max_attempts: 10
   # how many bytes of an over-long line are kept for the log
   raw_preview_bytes: 24
 
@@ -412,18 +459,20 @@ simulator:
   # how often the serving thread wakes to run its timers
   poll_ms: 2
   # time the simulated joint homing takes; null = not decided (a SimConfig needs it)
-  home_joints_ms: null
+  home_joints_ms: 300
   # simulated power-up angle of joint alpha; null = not decided
-  initial_alpha_deg: null
+  initial_alpha_deg: 163.6
   # simulated power-up angle of joint beta; null = not decided
-  initial_beta_deg: null
+  initial_beta_deg: 16.4
   # simulated Z position at power-up: TOP or BOTTOM
   initial_z: TOP
 
 # ---- Chess engine and the five difficulty modes (SPEC 9) ----------------------------------------------------------------
 engine:
-  # Stockfish executable (a per-machine path belongs in config/local.yaml or STOCKFISH_PATH)
-  path: stockfish
+  # Stockfish executable. The default is the Stockfish shipped in the project folder, so the copied folder runs on any Windows PC.
+  # A relative path with a folder in it is read from the project folder (not from where the program is started); a bare name
+  # (stockfish) is looked up on PATH; config/local.yaml or STOCKFISH_PATH can still point one machine somewhere else
+  path: stockfish/stockfish-windows-x86-64-universal.exe
   # extra time allowed on top of the think time before the engine counts as not answering
   answer_margin_ms: 5000
   # engine restarts before giving up
@@ -507,6 +556,177 @@ layout:
   # spare piece of each reserve slot, in slot order (Q, R, B or N)
   reserve_pieces: [Q, R, B, N]
 
+# ---- CorrectionMap (SPEC 6.5): measured offsets of the square centres, added to the target of every pick and place -------------
+correction_map:
+  # where the offsets are saved, relative to the repository root
+  file: data/correction_map.json
+  # largest offset the map may hold on either axis; below half a square, so a correction can never move a target onto the neighbouring square
+  max_offset_mm: 3.0
+  # share of a measured landing error that one CorrectionMap.learn() takes back (1 = all of it, small = slow and noise tolerant)
+  learn_gain: 0.5
+
+# ---- Vision (SPEC 8; phase 6): camera, calibration, YOLO, OpenCV fallback and the Move Detector --------------------------------
+vision:
+  camera:
+    # which camera to open; null = not chosen yet (the camera manager refuses to open). Resolving a camera by its device name needs
+    # an operating system device list, which belongs to the GUI (phase 7); the manager takes an index.
+    device_index: 0
+    # requested frame width
+    frame_width_px: 1920
+    # requested frame height
+    frame_height_px: 1080
+    # requested frame rate
+    fps_hz: 30
+    # no new frame for this long = the camera is lost (msg.camera_lost, FSM alarm CAMERA_LOST)
+    lost_frame_timeout_ms: 1000
+    # pause between attempts to reopen a lost camera
+    reopen_interval_ms: 1000
+    # how often the capture thread looks at its stop flag while it waits for a frame
+    read_poll_ms: 5
+    # SPEC 8.1: turn off auto exposure, auto white balance and autofocus once the camera is open, so the brightness the OpenCV
+    # fallback compares does not drift (false = leave the camera's automatic adjustment on). Best effort: a camera or backend that
+    # refuses a property only gets a warning in the log, and the log line "camera locked" lists the values the camera kept
+    lock_auto_adjust: true
+    # frames read and dropped after opening, before the lock, so the automatic adjustment has settled on the scene first
+    lock_after_frames: 30
+    # exposure to lock, in the backend's own units (DirectShow: about log2 of seconds, for example -6); null = keep the value the
+    # automatic exposure settled on. Copy it from the "camera locked" log line to get the same picture on every start
+    exposure: null
+    # white balance temperature to lock, in the backend's own units (usually kelvin, for example 4500); null = keep the settled value
+    white_balance_temperature: null
+    # focus to lock, in the backend's own units; null = keep the value the autofocus settled on
+    focus: null
+  calibration:
+    # folder of the camera calibration (intrinsics and the board homography)
+    dir: data/calibration
+    # calibration file name inside dir
+    file: calibration.json
+    # camera frame of the empty board, saved by the Calibration tab; the OpenCV fallback rectifies it into its empty-square reference
+    empty_file: empty_board.png
+    # the four board corners are clicked on the playing area; this much of a square around each corner is still accepted when
+    # a square is assigned (a piece foot just outside the grid)
+    corner_margin_squares: 0.25
+    # camera intrinsics from checkerboard poses (SPEC 8.1), measured in the Calibration tab; saved in the calibration file
+    intrinsics:
+      # inner corners of the printed checkerboard along one side, as OpenCV counts them (a board of 10 x 7 squares has 9 x 6)
+      pattern_columns: 9
+      # inner corners along the other side
+      pattern_rows: 6
+      # side of one square of the printed checkerboard
+      square_mm: 25.0
+      # poses the Calibration tab needs before it computes the intrinsics (SPEC 8.1: at least 20)
+      min_poses: 20
+      # a new pose must move the corners by at least this much (mean over the corners) from every pose already kept, so the same pose twice does not count
+      min_pose_change_px: 25.0
+      # reprojection error (RMS) above which the Calibration tab calls the result poor
+      max_rms_px: 1.0
+  yolo:
+    # model file (.pt or .onnx) loaded at INIT; null = no model chosen (the OpenCV fallback is offered instead)
+    model_file: null
+    # classes file next to the models: the 14 class names in the exact order of SPEC 8.2
+    classes_file: data/models/yolo/classes.yaml
+    # detections below this confidence are dropped
+    min_confidence: 0.25
+    # a square counts as trusted for the Move Detector only at or above this confidence (occluded, lifted or blurred pieces score lower)
+    trusted_confidence: 0.5
+  fallback:
+    # side of one square in the rectified (top-down) image the fallback compares
+    warp_square_px: 64
+    # the centre of each square that is compared with the empty-board reference (the border of the square is skipped), as a share of its side
+    center_crop_percent: 50
+    # mean absolute difference (0 to 1) between a square and the empty reference above which the square is occupied
+    occupied_min_difference: 0.12
+    # brightness (0 to 1) of the piece top above which an occupied square is a white piece, below it a black one
+    white_min_brightness: 0.5
+  move_detector:
+    # trusted squares the best hypothesis may disagree with (SPEC 8.3: at least 62 of 64 matching)
+    max_mismatch_squares: 2
+    # the best hypothesis is only accepted when at least this many squares are trusted (a covered board proves nothing)
+    min_trusted_squares: 56
+    # the best hypothesis must beat the second best by this many squares
+    score_margin_squares: 2
+    # the same move must be seen in this many frames in a row (about one second at 15 frames per second)
+    stable_frames: 15
+    # nothing matches for this long: warn the operator
+    no_match_warn_ms: 10000
+
+# ---- Desktop GUI (phase 7) ---------------------------------------------------------------------------------------------------------
+gui:
+  window:
+    # smallest window the layout is designed for (SPEC 11.1: at least 1280 x 720); the window scales above it
+    min_width_px: 1280
+    # smallest window height, see min_width_px
+    min_height_px: 720
+  font:
+    # text size of every widget
+    base_px: 14
+    # text size of headings, the status line and the tab titles
+    title_px: 18
+    # text size of the file letters and rank digits around the virtual board
+    coordinate_px: 12
+  board:
+    # the virtual board is never drawn smaller than this per square
+    min_square_px: 36
+    # room around the squares for the file letters and rank digits
+    margin_px: 24
+    # line width of the highlight frame (last move, selected square, suspect squares)
+    highlight_pen_px: 4
+    # height of a piece symbol as a share of a square (0 to 1)
+    piece_scale: 0.8
+  camera_view:
+    # the camera view is never narrower than this
+    min_width_px: 480
+    # how often the camera view takes the newest frame (older frames are dropped)
+    refresh_ms: 66
+    # line width of the grid and corner overlays drawn on the camera image
+    overlay_pen_px: 2
+    # radius of the dots that mark the board corners on the camera image
+    corner_marker_px: 8
+  panel:
+    # width of the control widget on the right of the Play tab
+    width_px: 360
+    # height of the Emergency Stop button (large on purpose)
+    estop_height_px: 56
+    # the move list is never shorter than this, so the buttons above it keep their size on a small window
+    move_list_min_px: 48
+  status:
+    # how long a notice (refused request, engine restart, ...) stays in the status line
+    message_ms: 8000
+  log:
+    # lines kept in the Log tab; the oldest are dropped
+    max_lines: 2000
+  demo:
+    # pause between the steps of the demo session (--demo), so each state can be seen; 0 = no pause
+    step_ms: 400
+  announce:
+    # how long the "check" banner stays on the board before it fades out (the end-of-game banner stays until the next game)
+    check_ms: 1400
+    # time a banner takes to fade in, and again to fade out
+    fade_ms: 260
+    # text size of the banner title (the subtitle uses gui.font.title_px)
+    title_px: 44
+    # confetti pieces thrown when the human wins
+    confetti_count: 90
+    # how long the confetti falls
+    confetti_ms: 3200
+    # time between two frames of the confetti
+    frame_ms: 16
+  tools:
+    # smallest width of a choice box or a number box on the Maintenance, Manual and Calibration tabs
+    field_width_px: 110
+  settings_tab:
+    # width of the section list on the left of the Settings tab
+    nav_width_px: 230
+    # width of the value field of a row
+    value_width_px: 170
+  maintenance:
+    # joint steps offered by the jog buttons
+    jog_steps_deg: [0.5, 1, 5, 10]
+    # Z steps offered by the jog buttons
+    jog_z_steps_mm: [1, 5, 10]
+    # steps offered by the X / Y buttons that nudge the gripper over a square when its offset is measured (Maintenance and Calibration tabs)
+    offset_steps_mm: [0.1, 0.5, 1]
+
 # ---- Paths (relative to the repository root) ------------------------------------------------------------------------------------
 paths:
   # folder of the saved game (FEN, PGN and the pending move)
@@ -517,6 +737,9 @@ paths:
   pgn_file: current.pgn
   # the engine move that is not committed yet
   pending_file: pending.json
+  # how many capture slots and which reserve slots the robot has filled (a piece physically sits in each), and the chain that is
+  # running: rewritten after every commit and before every chain, so a crash cannot make the planner drop a piece on an occupied slot
+  zones_file: zones.json
 
 # ---- Application log ----------------------------------------------------------------------------------------------------------------
 logging:

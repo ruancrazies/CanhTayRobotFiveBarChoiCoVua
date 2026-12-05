@@ -2,6 +2,8 @@ PySide6>=6.6
 PyYAML>=6.0
 pytest>=8.0
 pytest-qt>=4.4
+# Used by tests/test_requirements.py (version ranges); normally installed with pip, listed so a clean environment has it.
+packaging>=23
 
 # Phase 1 onward
 numpy>=1.26
@@ -14,3 +16,12 @@ chess>=1.10
 # loop:// transport tests of tests/test_serial_link.py. The upper bound keeps a future 4.x, which may change the
 # Serial API, from being installed unseen: widen it only after running the suite against it.
 pyserial>=3.5,<4
+
+# Phase 6 onward (vision). OpenCV is imported only when a real camera is opened or a frame is rectified; the pure logic and its
+# tests do not need it. The YOLO backend needs 'ultralytics' (a large dependency, installed only on the machine that runs the
+# detector: pip install ultralytics); without it the OpenCV fallback still works.
+opencv-python-headless>=4.8
+
+# Optional, only on the machine that runs the YOLO detector (large: pulls in PyTorch). The shipped data/models/yolo/weights.pt was
+# trained with Ultralytics 8.4.55 (a model file may need the same major/minor to load). Install with:  pip install "ultralytics>=8.4,<8.5"
+# Not listed as a line on purpose: the OpenCV fallback and the whole test suite work without it.

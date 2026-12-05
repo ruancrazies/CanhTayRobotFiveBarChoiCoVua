@@ -9,9 +9,11 @@ data/games/*
 !data/games/.gitkeep
 data/models/yolo/*
 !data/models/yolo/.gitkeep
+!data/models/yolo/classes.yaml
 data/calibration/*
 !data/calibration/.gitkeep
 *.log
 
 # Per-machine overrides (for example the Stockfish path); copy config/local.example.yaml
 config/local.yaml
+config/*.bak

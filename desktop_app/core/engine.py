@@ -38,6 +38,7 @@ from desktop_app.utils.settings import (
     PathSource,
     Settings,
     load_settings,
+    resolve_engine_path,
     to_seconds,
 )
 
@@ -165,6 +166,7 @@ class StockfishBackend:
     """Real Stockfish through ``chess.engine.SimpleEngine``."""
 
     def __init__(self, path: str) -> None:
+        path = resolve_engine_path(path)  # "stockfish/x.exe" is read from the project folder, a bare name from PATH
         try:
             self._engine = chess.engine.SimpleEngine.popen_uci(path)
         except (OSError, chess.engine.EngineError, chess.engine.EngineTerminatedError) as exc:

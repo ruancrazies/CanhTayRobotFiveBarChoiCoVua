@@ -33,8 +33,9 @@ from typing import Callable, Optional, Protocol, Sequence, TextIO
 import chess
 
 from desktop_app.core.engine import MODE_KEYS, Engine, EngineError, engine_config_from_settings
-from desktop_app.core.fsm import ALARM_CODES, Fsm, State, Trigger
-from desktop_app.core.game_state import GameState, MoveSource, default_games_dir
+from desktop_app.core.fsm import ALARM_CODES, BOARD_BEFORE, Fsm, State, Trigger
+from desktop_app.core.game_state import GameState, MoveSource, PersistenceError, default_games_dir
+from desktop_app.core.zone_ledger import ZoneLedger
 from desktop_app.core.move_planner import (
     GraspProfiles,
     GripAction,
@@ -200,10 +201,14 @@ class ConsoleGame:
         input_fn: Callable[[str], str],
         out: TextIO,
         inventory: Optional[ZoneInventory] = None,
+        ledger: Optional[ZoneLedger] = None,
         initial_world: Optional[PhysicalWorld] = None,
         alarm_source: Optional[Callable[[State], Optional[str]]] = None,
     ) -> None:
         """``initial_world`` is what the stub camera sees at start (default: the GameState position).
+
+        ``ledger`` keeps the used slots on disk (zones.json): written before every chain and after every commit, so a crash cannot
+        make the planner drop a piece on a slot that already holds one. Without it the inventory lives in memory only.
 
         ``alarm_source`` stands in for the ESP32 and camera threads: it is asked once per state the
         loop enters and may return an alarm code (for example ``"ESTOP"``) to raise in that state.
@@ -219,7 +224,8 @@ class ConsoleGame:
         self.fsm = fsm
         self._input = input_fn
         self._out = out
-        self.inventory = inventory if inventory is not None else ZoneInventory()
+        self.ledger = ledger
+        self.inventory = inventory if inventory is not None else (ledger.inventory if ledger is not None else ZoneInventory())
         self.world: Optional[PhysicalWorld] = None
         self.robot: Optional[StubRobot] = None
         self.chains: list[MoveChain] = []
@@ -311,10 +317,18 @@ class ConsoleGame:
         code = self._alarm_source(state)
         return code is not None and self._raise_alarm(code, f"simulated alarm in {state.value}")
 
-    def _fail(self, trigger: Trigger, text: str) -> None:
-        """Report a failure of the work of a state: the FSM moves to ERROR_RECOVER."""
+    def _fail(self, trigger: Trigger, text: str, *, arm_safe: bool = False) -> None:
+        """Report a failure of the work of a state: the FSM moves to ERROR_RECOVER.
+
+        ``arm_safe`` is only for a failure that is certain not to have left the arm anywhere unusual; every other
+        EXEC_FAILED / VERIFY_FAILED makes homing mandatory (the FSM's default)."""
         self._error = text
-        self.fsm.handle(trigger, **({"reason": text} if trigger in (Trigger.ENGINE_FAILED, Trigger.PLAN_FAILED) else {}))
+        if trigger in (Trigger.ENGINE_FAILED, Trigger.PLAN_FAILED):
+            self.fsm.handle(trigger, reason=text)
+        elif arm_safe:
+            self.fsm.handle(trigger, arm_safe=True)
+        else:
+            self.fsm.handle(trigger)
 
     def _setup_check(self) -> Optional[RunResult]:
         """SETUP_CHECK: compare the camera with a recovered pending move, then press Start."""
@@ -341,7 +355,7 @@ class ConsoleGame:
         if self.fsm.homing_required:
             self._say("Homing is mandatory before the game goes on.")
         raw = self._ask(
-            "Fix the cause, then type 'resync' ('fixed' = pieces put back to the position before the move, "
+            "Fix the cause, then type 'resync' ('fixed' = pieces put back to the position before the move and the slots of the unfinished chain emptied, "
             "'emptied' = capture zone emptied, 'quit'): "
         )
         if raw is None or raw.lower() in ("quit", "exit"):
@@ -352,14 +366,20 @@ class ConsoleGame:
             assert self.world is not None
             self.world.sync_squares(game.board)  # the operator put every piece back by hand
             self.robot = StubRobot(self.world, may_move=lambda: self.fsm.arm_may_move)
+            if self.ledger is not None:
+                self.ledger.cancel_chain()  # ... which includes the slots the unfinished chain may have filled
         elif raw.lower() in ("resync", ""):
+            resync_payload: dict[str, str] = {}
             if game.pending_move is not None and not self.fsm.homing_required:
                 # Like SETUP_CHECK: the board may already show the finished move (for example the camera
                 # was lost during VERIFY). Commit it instead of redoing it; refuse while a piece is half-way.
-                if self._resolve_pending() is None:
+                choice = self._resolve_pending()
+                if choice is None:
                     self._say("A piece is half-way: put the pieces back ('fixed') or finish the move, then resync.")
                     return None
-            result = self.fsm.handle(Trigger.RESYNC)
+                if "board" in choice:  # the board shows the position before the move: the FSM wants that said
+                    resync_payload["board"] = choice["board"]
+            result = self.fsm.handle(Trigger.RESYNC, **resync_payload)
             if not result.accepted:
                 self._say(f"Cannot resync: {result.reason}")
         else:
@@ -367,7 +387,10 @@ class ConsoleGame:
         return None
 
     def _empty_capture_zone(self) -> None:
-        self.inventory = ZoneInventory(capture_used=0, reserve_used=self.inventory.reserve_used)
+        if self.ledger is not None:
+            self.inventory = self.ledger.empty_capture_zone(self.game.fen())
+        else:
+            self.inventory = ZoneInventory(capture_used=0, reserve_used=self.inventory.reserve_used)
         if self.world is not None:  # the operator physically took the pieces out of the zone
             for name in [n for n in self.world.pieces if n.startswith("capture_slot")]:
                 del self.world.pieces[name]
@@ -382,11 +405,23 @@ class ConsoleGame:
         outcome = classify_pending(self.world.squares(), game.board, game.preview_move(move))
         self._say(f"Recovered an unfinished engine move {game.san(move)} ({move.uci()}): the board shows {outcome}.")
         if outcome == "before":
-            return {"pending": "redo"}
+            return {"pending": "redo", "board": BOARD_BEFORE}  # the FSM refuses a redo the board was not checked for
         if outcome == "after":
-            game.commit_move(move, MoveSource.ENGINE)
-            chain = self._pending_chain
-            if chain is not None and chain.move_uci == move.uci():
+            chain = self._pending_chain if self._pending_chain is not None and self._pending_chain.move_uci == move.uci() else None
+            intent = self.ledger.intent if self.ledger is not None else None
+            if chain is None and (intent is None or intent.move_uci != move.uci()):
+                # After a restart nothing in memory says which slots this chain filled (and no stored intent): plan it again from the
+                # position BEFORE the move (the same plan, the same slots) so that its slots are counted. Without this the next capture
+                # would be dropped on the piece that is already lying in the slot.
+                try:
+                    chain = self.planner.plan(game.board, move, self.inventory)
+                except MovePlanError as exc:
+                    self._say(f"The move had been made but which slots it filled cannot be worked out ({exc}): empty the capture zone, then 'emptied'.")
+                    return None
+            game.commit_move(move, MoveSource.ENGINE)  # the game first: a crash before the ledger is caught up from the history
+            if self.ledger is not None:
+                self.inventory = self.ledger.commit(chain, game.fen())
+            elif chain is not None:
                 self.inventory = self.inventory.consume(chain)
             self._pending_chain = None
             self._say("The move had been fully made; it is committed now.")
@@ -479,6 +514,8 @@ class ConsoleGame:
 
     def _robot_exec(self) -> Optional[RunResult]:
         assert self.robot is not None and self._pending_chain is not None
+        if self.ledger is not None:
+            self.ledger.begin_chain(self._pending_chain, self.game.fen())  # the slots it will fill, on disk BEFORE the first command
         try:
             self.robot.execute(self._pending_chain)
         except StubRobotError as exc:
@@ -498,10 +535,14 @@ class ConsoleGame:
         wrong = suspect_squares(expected, self.world.squares())
         if wrong:
             self._say(f"VERIFY failed, suspect squares: {', '.join(wrong)}")
-            self._fail(Trigger.VERIFY_FAILED, f"VERIFY failed, suspect squares: {', '.join(wrong)}")
+            # The chain and the park leg finished: only the board check failed, the arm is safe (no homing needed).
+            self._fail(Trigger.VERIFY_FAILED, f"VERIFY failed, suspect squares: {', '.join(wrong)}", arm_safe=True)
             return None
         record = game.commit_move(move, MoveSource.ENGINE)
-        self.inventory = self.inventory.consume(self._pending_chain)
+        if self.ledger is not None:
+            self.inventory = self.ledger.commit(self._pending_chain, game.fen())
+        else:
+            self.inventory = self.inventory.consume(self._pending_chain)
         self._pending_chain = None
         self._say(f"Engine plays {record.san}.")
         fsm.handle(Trigger.VERIFY_OK)
@@ -575,14 +616,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     data_dir = args.data_dir if args.data_dir is not None else default_games_dir()
     game = None if args.new else GameState.load(data_dir)
+    fresh = game is None
     if game is None:
         game = GameState.new_game(data_dir)
-    inventory = ZoneInventory.from_history(game.history, planner.reserve_pieces)
+    ledger = ZoneLedger(data_dir, planner.reserve_pieces, len(zones.capture_zone))
+    try:
+        if fresh:
+            ledger.reset(game.fen())  # a new game starts with empty zones; an old zones.json must not leak into it
+        inventory = ledger.load(game)  # zones.json reconciled with the history (rebuilt from it when missing)
+    except PersistenceError as exc:
+        out.write(f"Cannot start: {exc}\n")
+        return 2
 
     engine = Engine(engine_config_from_settings(settings), mode=args.mode)
     try:
         runner = ConsoleGame(
-            game=game, engine=engine, planner=planner, fsm=Fsm(), input_fn=input, out=out, inventory=inventory
+            game=game, engine=engine, planner=planner, fsm=Fsm(), input_fn=input, out=out, inventory=inventory, ledger=ledger
         )
         result = runner.run(chess.WHITE if args.color == "white" else chess.BLACK)
     finally:

@@ -1,5 +1,6 @@
 """Five-bar kinematics, trajectories and board geometry (phase 1)."""
 
+from desktop_app.kinematics.correction_map import CorrectionMap, CorrectionMapError
 from desktop_app.kinematics.dimension import (
     BoardExtent,
     BoardGeometry,
@@ -25,6 +26,8 @@ from desktop_app.kinematics.trajectory import (
 __all__ = [
     "BoardExtent",
     "BoardGeometry",
+    "CorrectionMap",
+    "CorrectionMapError",
     "FiveBarKinematics",
     "InvalidPoseError",
     "KinematicsError",

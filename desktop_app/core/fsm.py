@@ -12,10 +12,22 @@ Failures (7.2):
   * ENGINE_THINK: ENGINE_FAILED (engine failed or timed out) -> ERROR_RECOVER.
   * PLAN: PLAN_FAILED (invalid point, or no free capture or reserve slot) -> ERROR_RECOVER.
   * ROBOT_EXEC / VERIFY: EXEC_FAILED / VERIFY_FAILED -> ERROR_RECOVER.
-  * ALARM (ESTOP, HB_TIMEOUT, SENSOR_FAULT, camera loss, ...) from ANY running state ->
-    ERROR_RECOVER. "Running" is every state except IDLE (program off), GAME_OVER (nothing in
-    flight) and ERROR_RECOVER itself. An alarm that arrives while already in ERROR_RECOVER keeps the
-    state but can make homing mandatory.
+  * ALARM (ESTOP, HB_TIMEOUT, SENSOR_FAULT, ...) from ANY running state -> ERROR_RECOVER.
+    "Running" is every state except IDLE (program off), GAME_OVER (nothing in flight) and
+    ERROR_RECOVER itself. An alarm that arrives while already in ERROR_RECOVER keeps the state but
+    can make homing mandatory. In GAME_OVER a firmware alarm keeps the state and makes homing
+    mandatory too (NEW_GAME then goes through HOMING): the arm may have been stopped anywhere.
+  * CAMERA_LOST is not a robot alarm: while the arm is moving (HOMING, ROBOT_EXEC, VERIFY) it is
+    accepted but only takes effect when the arm is at rest again (the Commander keeps sending the
+    chain, possibly with a piece in the gripper; an immediate ERROR_RECOVER would leave it there).
+  * EXEC_FAILED / VERIFY_FAILED make homing mandatory by default: a failure in the middle of a chain
+    (a reply timeout, a Commander error) may leave the arm anywhere, even holding a piece, and the
+    planner assumes a chain starts from park. Only a caller that knows the arm is safe (the chain
+    finished and the arm is parked; only the board check failed) passes ``arm_safe=True``.
+  * Redoing a pending move (START pending="redo", or RESYNC to PLAN once the chain had started)
+    needs ``board="before"``: the caller has checked that the physical board shows the position
+    before the move. A half-done capture replayed from the start would grip an empty square and
+    drop a piece on an occupied capture slot.
   * ERROR_RECOVER leaves only through RESYNC, to WAIT_HUMAN, PLAN, ENGINE_THINK, HOMING or
     GAME_OVER. pending_move is kept. The exit is chosen from the game, never from the camera (see
     ``_on_resync``).
@@ -105,7 +117,15 @@ class Trigger(str, Enum):
 # where the firmware answers every MOVE with error:4, so they are in the list. CAMERA_LOST is not a robot alarm.
 HOMING_MANDATORY_ALARMS = frozenset({"ESTOP", "STEP_LOSS", "HB_TIMEOUT", "SENSOR_FAULT", "LIMIT_Z", "Z_TIMEOUT"})
 # Alarm codes the FSM accepts with ALARM: the firmware alarms of SPEC 5.2 plus camera loss (msg.camera_lost).
-ALARM_CODES = frozenset({"ESTOP", "HB_TIMEOUT", "SENSOR_FAULT", "STEP_LOSS", "LIMIT_Z", "Z_TIMEOUT", "CAMERA_LOST"})
+CAMERA_LOST = "CAMERA_LOST"
+ALARM_CODES = frozenset({"ESTOP", "HB_TIMEOUT", "SENSOR_FAULT", "STEP_LOSS", "LIMIT_Z", "Z_TIMEOUT", CAMERA_LOST})
+
+# Payload value of RESYNC / START(pending="redo"): the physical board was checked and shows the position BEFORE the pending move.
+BOARD_BEFORE = "before"
+_REDO_NEEDS_BOARD = (
+    f"redoing the pending move needs board={BOARD_BEFORE!r}: check that the board shows the position before the move "
+    "(a half-made capture replayed from the start would grip an empty square and drop a piece on an occupied slot)"
+)
 
 S = State
 T = Trigger
@@ -120,6 +140,22 @@ ARM_MOVING_STATES = frozenset({State.HOMING, State.ROBOT_EXEC, State.VERIFY})
 COMPUTE_ONLY_STATES = frozenset({State.ENGINE_THINK, State.PLAN})
 # SPEC 7.2 / rule 4: move detection is unlocked here and nowhere else.
 DETECTING_STATES = frozenset({State.WAIT_HUMAN})
+
+# Which states allow which GUI control (SPEC 8.1, 8.2, 9, 11.1). The FSM is the one place that says so; the GUI only reads it.
+# A YOLO model may be switched only here (SPEC 8.2).
+MODEL_SWITCH_STATES = frozenset({State.IDLE, State.PAUSED, State.SETUP_CHECK})
+# The camera may be chosen, and the device list scanned, only where neither the arm nor the Move Detector is using it (SPEC 8.1:
+# never while the robot runs; the scan in INIT and ERROR_RECOVER is the application's own, not a button).
+CAMERA_SELECT_STATES = frozenset({State.IDLE, State.SETUP_CHECK, State.PAUSED, State.ERROR_RECOVER, State.GAME_OVER})
+# The side to play is chosen before a game starts (START carries it) and between games.
+SIDE_SELECT_STATES = frozenset({State.IDLE, State.SETUP_CHECK, State.GAME_OVER})
+# The difficulty mode takes effect from the next engine move (SPEC 9), so it may change whenever the engine is not in the middle of one.
+MODE_SELECT_STATES = frozenset({State.IDLE, State.SETUP_CHECK, State.WAIT_HUMAN, State.PAUSED, State.GAME_OVER})
+# Manual robot and calibration actions (jog, homing from the Calibration tab...) only while the FSM is idle (SPEC 11.1).
+MAINTENANCE_STATES = frozenset({State.IDLE})
+
+# Entering one of these means the pending move is committed or gone: the chain bookkeeping starts again.
+_CHAIN_SETTLED_STATES = frozenset({State.ENGINE_THINK, State.WAIT_HUMAN, State.GAME_OVER, State.INIT})
 
 # Every state change the FSM can make: (state, trigger) -> possible next states (SPEC 7.2 and 7.3).
 TRANSITIONS: Mapping[tuple[State, Trigger], frozenset[State]] = {
@@ -142,7 +178,8 @@ TRANSITIONS: Mapping[tuple[State, Trigger], frozenset[State]] = {
     (S.PAUSED, T.RESUME): frozenset({S.WAIT_HUMAN, S.PLAN, S.ROBOT_EXEC}),
     (S.ERROR_RECOVER, T.RESYNC): frozenset({S.HOMING, S.PLAN, S.ENGINE_THINK, S.WAIT_HUMAN, S.GAME_OVER}),
     (S.ERROR_RECOVER, T.ALARM): frozenset({S.ERROR_RECOVER}),  # stays; may make homing mandatory
-    (S.GAME_OVER, T.NEW_GAME): frozenset({S.SETUP_CHECK}),
+    (S.GAME_OVER, T.ALARM): frozenset({S.GAME_OVER}),  # stays; a firmware alarm makes homing mandatory (NEW_GAME homes first)
+    (S.GAME_OVER, T.NEW_GAME): frozenset({S.SETUP_CHECK, S.HOMING}),
     (S.GAME_OVER, T.RESTART): frozenset({S.INIT}),
     # An alarm from ANY running state (SPEC 7.2: ERROR_RECOVER is "entered from any running state").
     **{(state, T.ALARM): frozenset({S.ERROR_RECOVER}) for state in RUNNING_STATES},
@@ -172,10 +209,34 @@ class StateChanged(Notification):
 
 
 @dataclass(frozen=True)
+class AlarmRaised(Notification):
+    """The FSM accepted an alarm (one of ``ALARM_CODES``). Published just BEFORE the ``StateChanged`` it causes, if any."""
+
+    code: str
+    homing_required: bool
+
+
+@dataclass(frozen=True)
 class RequestRejected(Notification):
     trigger: Trigger
     state: State
     reason: str
+
+
+@dataclass(frozen=True)
+class FsmStatus(Notification):
+    """Flags of the FSM that ``StateChanged`` does not carry, published after every ACCEPTED request (also a deferred one).
+
+    The GUI mirrors these (a pause waiting for the step to finish, homing made mandatory, ...) without reading the FSM
+    from its own thread. ``human_color`` is ``None`` until a side was chosen.
+    """
+
+    state: State
+    pause_pending: bool
+    shutdown_pending: bool
+    homing_required: bool
+    chain_started: bool
+    human_color: Optional[bool]
 
 
 @dataclass(frozen=True)
@@ -206,6 +267,8 @@ class _Decision:
     resume_to: Optional[State] = None
     homing_required: Optional[bool] = None
     human_color: Optional[chess.Color] = None
+    camera_lost_pending: Optional[bool] = None
+    chain_started: Optional[bool] = None
 
 
 def _refuse(reason: str) -> _Decision:
@@ -230,6 +293,8 @@ class Fsm:
         self._shutdown_pending = False
         self._resume_state: Optional[State] = None
         self._homing_required = False
+        self._camera_lost_pending = False  # CAMERA_LOST arrived while the arm was moving: handled when it is at rest
+        self._chain_started = False  # ROBOT_EXEC began for the pending move and the board was not confirmed back since
         self._subscription = bus.subscribe(FsmRequest, self._on_request) if bus is not None else None
 
     # ------------------------------------------------------------------ #
@@ -260,6 +325,15 @@ class Fsm:
     @property
     def homing_required(self) -> bool:
         return self._homing_required
+
+    @property
+    def camera_lost_pending(self) -> bool:
+        return self._camera_lost_pending
+
+    @property
+    def chain_started(self) -> bool:
+        """True while a pending move's chain may have been partly carried out (see "Redoing a pending move" above)."""
+        return self._chain_started
 
     @property
     def move_detector_enabled(self) -> bool:
@@ -304,14 +378,27 @@ class Fsm:
             else:
                 self._apply(decision)
                 result = TransitionResult(True, previous, self._state, decision.reason, decision.deferred)
-                events = (
-                    [StateChanged(previous, self._state, trigger, decision.reason)] if self._state is not previous else []
-                )
+                events = []
+                if trigger is T.ALARM:
+                    events.append(AlarmRaised(str(payload["alarm"]), self._homing_required))
+                if self._state is not previous:
+                    events.append(StateChanged(previous, self._state, trigger, decision.reason))
                 logger.info("%s: %s -> %s (%s)", trigger.value, previous.value, self._state.value, decision.reason)
+                events.append(self._status())
         if self._bus is not None:
             for event in events:
                 self._bus.publish(event)
         return result
+
+    def _status(self) -> FsmStatus:
+        return FsmStatus(
+            state=self._state,
+            pause_pending=self._pause_pending,
+            shutdown_pending=self._shutdown_pending,
+            homing_required=self._homing_required,
+            chain_started=self._chain_started,
+            human_color=self._human_color,
+        )
 
     def _on_request(self, request: FsmRequest) -> None:
         self.handle(request.trigger, **dict(request.payload))
@@ -375,6 +462,11 @@ class Fsm:
     def _route(self, natural: State, reason: str) -> _Decision:
         """Apply a deferred shutdown or pause to the natural next state."""
         state = self._state
+        if self._camera_lost_pending and state in ARM_MOVING_STATES and natural not in ARM_MOVING_STATES:
+            # The camera was lost while the arm was moving; the arm is at rest now, so the alarm takes effect. Homing is not
+            # needed for it (the work finished normally), except before a game runs: no side is chosen yet, recovery re-homes.
+            return _Decision(True, f"camera lost during {state.value}: handled now that the arm is at rest", S.ERROR_RECOVER,
+                             homing_required=state in PRE_GAME_STATES)
         if self._shutdown_pending and state in DEFERRABLE_SHUTDOWN_STATES:
             return _Decision(True, "shutdown after the running work finished", S.IDLE)
         if self._pause_pending and (state, natural) in _PAUSE_POINTS:
@@ -420,7 +512,9 @@ class Fsm:
                 return _refuse("there is no pending move to redo")
             if game.turn == color:
                 return _refuse("a pending move belongs to the engine, but it is the human's turn")
-            return _Decision(True, "redo the pending move", S.PLAN, human_color=color)
+            if payload.get("board") != BOARD_BEFORE:
+                return _refuse(_REDO_NEEDS_BOARD)
+            return _Decision(True, "redo the pending move", S.PLAN, human_color=color, chain_started=False)
         target = S.WAIT_HUMAN if game.turn == color else S.ENGINE_THINK
         return _Decision(True, "game started", target, human_color=color)
 
@@ -477,11 +571,16 @@ class Fsm:
         alarm = payload.get("alarm")
         if alarm is not None and not isinstance(alarm, str):
             return _refuse("alarm must be a string code")
+        arm_safe = payload.get("arm_safe")
+        if arm_safe is not None and not isinstance(arm_safe, bool):
+            return _refuse("arm_safe must be a bool")
+        # Homing is the default: nobody knows where a failed chain left the arm. Only a caller that knows it is parked (the
+        # chain and the park leg finished, only the board check failed) says so, and a firmware alarm always wins over that.
         return _Decision(
             True,
             f"fault: {alarm or trigger.value}",
             S.ERROR_RECOVER,
-            homing_required=alarm in HOMING_MANDATORY_ALARMS,
+            homing_required=not arm_safe or alarm in HOMING_MANDATORY_ALARMS,
         )
 
     def _on_failure(self, trigger: Trigger, payload: Mapping[str, Any]) -> _Decision:
@@ -499,12 +598,21 @@ class Fsm:
         if not isinstance(alarm, str) or alarm not in ALARM_CODES:
             return _refuse(f"ALARM needs alarm to be one of {sorted(ALARM_CODES)}, got {alarm!r}")
         mandatory = alarm in HOMING_MANDATORY_ALARMS
+        if self._state is S.GAME_OVER:
+            if not mandatory:
+                return _refuse(f"{self._state.value} is not a running state")
+            # Nothing is in flight, but the arm may have been stopped anywhere (a late HB_TIMEOUT, an ESTOP pressed after the
+            # game ended): the next game must home first, so the flag is kept here and NEW_GAME reads it.
+            return _Decision(True, f"alarm {alarm} after the game ended", homing_required=True)  # no state change
         if self._state is S.ERROR_RECOVER:
             # Already in error: stay, but never forget that homing became mandatory.
             return _Decision(True, f"alarm {alarm} while recovering", S.ERROR_RECOVER,
                              homing_required=self._homing_required or mandatory)
         if self._state not in RUNNING_STATES:
             return _refuse(f"{self._state.value} is not a running state")
+        if alarm == CAMERA_LOST and self._state in ARM_MOVING_STATES:
+            return _Decision(True, f"alarm {alarm} while the arm moves: handled when it is at rest", deferred=True,
+                             camera_lost_pending=True)
         return _Decision(True, f"alarm: {alarm}", S.ERROR_RECOVER,
                          homing_required=mandatory or self._state in PRE_GAME_STATES)
 
@@ -542,7 +650,9 @@ class Fsm:
         if game.is_game_over and game.pending_move is None:
             return _Decision(True, "the game is over", S.GAME_OVER)
         if game.pending_move is not None:
-            return _Decision(True, "redo the kept pending move", S.PLAN)
+            if self._chain_started and payload.get("board") != BOARD_BEFORE:
+                return _refuse(_REDO_NEEDS_BOARD)
+            return _Decision(True, "redo the kept pending move", S.PLAN, chain_started=False)
         if game.turn == self._human_color:
             return _Decision(True, "back to the human's turn", S.WAIT_HUMAN)
         return _Decision(True, "the engine's turn with no pending move: ask the engine again", S.ENGINE_THINK)
@@ -550,6 +660,8 @@ class Fsm:
     def _on_new_game(self, trigger: Trigger, payload: Mapping[str, Any]) -> _Decision:
         if self._state is not S.GAME_OVER:
             return self._wrong_state(trigger)
+        if self._homing_required:
+            return _Decision(True, "new game: homing is mandatory first", S.HOMING)
         return _Decision(True, "new game", S.SETUP_CHECK)
 
     def _on_restart(self, trigger: Trigger, payload: Mapping[str, Any]) -> _Decision:
@@ -562,6 +674,10 @@ class Fsm:
             self._human_color = decision.human_color
         if decision.homing_required is not None:
             self._homing_required = decision.homing_required
+        if decision.camera_lost_pending is not None:
+            self._camera_lost_pending = decision.camera_lost_pending
+        if decision.chain_started is not None:
+            self._chain_started = decision.chain_started
         if decision.pause_pending is not None:
             self._pause_pending = decision.pause_pending
         if decision.shutdown_pending is not None:
@@ -574,7 +690,13 @@ class Fsm:
         elif target is not State.PAUSED:
             self._resume_state = None
         self._state = target
+        if target is State.ROBOT_EXEC:
+            self._chain_started = True  # from now on the arm may have done part of the pending move
+        elif target in _CHAIN_SETTLED_STATES:
+            self._chain_started = False
         # A deferred request only lives while the state it waits in is current.
+        if target not in ARM_MOVING_STATES:
+            self._camera_lost_pending = False
         if target not in DEFERRABLE_PAUSE_STATES:
             self._pause_pending = False
         if target not in DEFERRABLE_SHUTDOWN_STATES:

@@ -159,6 +159,13 @@ class Workspace:
             )
         return mu
 
+    def point_at(self, alpha_deg: float, beta_deg: float) -> Point:
+        """Where the gripper is for the joint angles (forward kinematics), without any workspace check.
+
+        The planner needs it to start a leg from where the arm really stands; the check of the point is the leg's own.
+        """
+        return self.model.fk(alpha_deg, beta_deg)
+
     def contains(self, x: float, y: float) -> bool:
         try:
             self.check_point(x, y)

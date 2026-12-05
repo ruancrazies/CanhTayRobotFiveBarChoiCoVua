@@ -14,6 +14,27 @@ Layers, bottom to top:
   oldest command in flight is the one a reply belongs to. ``done`` is asynchronous and never
   frees a slot.
 
+Staying in step (replies carry no tag)
+--------------------------------------
+Because replies are matched by order, ONE lost or damaged reply would shift every later ``ok`` / ``error`` onto the wrong
+command, and a running chain could take the ``error`` of one command for the answer of another. So the link does not trust
+the order blindly; it declares itself OUT OF SYNC, at once, on any of:
+
+* a reply (``ok``, ``error:<n>``, data line) with no command in flight, or a data line that does not belong to the oldest
+  command, or an ``ok`` for POS / INFO without the data line before it (or a second data line);
+* ``error:1``: every command the PC sends is declared, so the ESP32 can only have received a damaged or invented line;
+* a line that cannot be used (not ASCII, control characters, too long, not a response) while commands are in flight: it may
+  have been the reply;
+* the oldest command in flight unanswered for ``link.reply_timeout_ms`` (a lost reply, or a lost command).
+
+Out of sync, the link forgets what was in flight, reports :class:`Desynced` (the Robot Commander stops the arm and demands
+homing, exactly as for a lost link), refuses every command but ESTOP, and re-aligns itself: it sends a probe, ``INFO``
+(``POS`` when an ``INFO`` was among the lost commands), whose reply is a data line and therefore recognisable. The ESP32
+answers in order, so every stale ``ok`` / ``error`` / data line arrives BEFORE the probe's own data line and is discarded
+(``!alarm`` and ``done`` still pass through: they are never discarded). When the probe's data line and ``ok`` have arrived
+the link is certainly in step again: :class:`Resynced`, state CONNECTED. When the probe is not answered in
+``link.reply_timeout_ms`` the link is treated as lost (:class:`Disconnected`, reconnect policy as usual).
+
 Reconnect: when the cable is lost the link reports :class:`Disconnected` with the commands that
 were in flight, then (if a :class:`ReconnectPolicy` is set) keeps trying to reopen the transport.
 It NEVER resends a command after a reconnect: a MOVE may have been half-applied, and the ESP32 will
@@ -36,7 +57,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Deque, Optional, Union
 
-from config.protocol_commands import Ack, AlarmCode, COMMANDS
+from config.protocol_commands import Ack, AlarmCode, COMMANDS, CommandName, ErrorCode
 from desktop_app.hardware.protocol import (
     Alarm,
     Command,
@@ -55,6 +76,8 @@ from desktop_app.utils.settings import Settings, get_settings, to_seconds
 logger = logging.getLogger(__name__)
 
 _NEWLINE = b"\n"[0]  # the byte that ends a line
+_INFO = CommandName.INFO.value  # the resync probes: their reply is a data line, which cannot be mistaken for an ok
+_POS = CommandName.POS.value
 
 
 # --------------------------------------------------------------------------- #
@@ -453,7 +476,23 @@ class ReconnectFailed:
     attempts: int
 
 
-LinkMessage = Union[Reply, Unsolicited, BadLine, Connected, Disconnected, ReconnectFailed]
+@dataclass(frozen=True)
+class Desynced:
+    """The replies can no longer be matched to the commands (see "Staying in step"). The link has forgotten what was in flight:
+    the outcome of ``lost`` is unknown. The Robot Commander must stop the arm (the link is already refusing new commands)."""
+
+    reason: str
+    lost: tuple[Command, ...]
+
+
+@dataclass(frozen=True)
+class Resynced:
+    """The probe was answered: the link is in step again. ``discarded`` stale replies were thrown away on the way."""
+
+    discarded: int
+
+
+LinkMessage = Union[Reply, Unsolicited, BadLine, Connected, Disconnected, ReconnectFailed, Desynced, Resynced]
 Listener = Callable[[LinkMessage], None]
 
 
@@ -462,6 +501,7 @@ class LinkState(str, Enum):
     CONNECTED = "connected"
     RECONNECTING = "reconnecting"
     DISCONNECTED = "disconnected"  # lost, and not retrying
+    RESYNCING = "resyncing"  # out of sync, being re-aligned: only ESTOP may be sent
 
 
 @dataclass(frozen=True)
@@ -495,6 +535,9 @@ class LinkSettings:
     read_poll_s: float  # how often the reader thread looks at the stop flag
     max_line_bytes: Optional[int] = None  # None: serial.max_line_bytes of the settings (the same limit as the firmware)
     reconnect: Optional[ReconnectPolicy] = None
+    # How long the oldest command may wait for its reply, and the resync probe for its answer. None (no deadline) is for tests
+    # that drive the device by hand: from_settings always sets it (link.reply_timeout_ms cannot be null).
+    reply_timeout_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.max_in_flight < 1:
@@ -503,6 +546,8 @@ class LinkSettings:
             raise ValueError("read_poll_s must be > 0")
         if self.max_line_bytes is not None and self.max_line_bytes < 1:
             raise ValueError("max_line_bytes must be >= 1")
+        if self.reply_timeout_s is not None and not self.reply_timeout_s > 0:
+            raise ValueError("reply_timeout_s must be > 0 or None")
 
     @classmethod
     def from_settings(cls, config: Optional[Settings] = None) -> "LinkSettings":
@@ -512,6 +557,7 @@ class LinkSettings:
             read_poll_s=to_seconds(cfg.link.read_poll_ms),
             max_line_bytes=cfg.serial.max_line_bytes,
             reconnect=ReconnectPolicy.from_settings(cfg),
+            reply_timeout_s=to_seconds(cfg.link.reply_timeout_ms),
         )
 
 
@@ -531,6 +577,12 @@ class SerialLink:
         self._cond = threading.Condition()
         self._state = LinkState.STOPPED
         self._in_flight: Deque[Command] = deque()
+        self._head_since = 0.0  # when the oldest command in flight was sent, or became the oldest
+        self._head_data = False  # the oldest command's data line (POS, INFO) has arrived; its ok must follow
+        self._probe: Optional[Command] = None  # the resync probe being waited for
+        self._probe_data_seen = False
+        self._probe_deadline: Optional[float] = None
+        self._resync_discarded = 0
         self._listeners: list[Listener] = []
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -589,6 +641,7 @@ class SerialLink:
         self._stop.clear()
         with self._cond:
             self._in_flight.clear()
+            self._head_data = False
             self._state = LinkState.CONNECTED
             self._cond.notify_all()
         self._thread = threading.Thread(target=self._run, name="serial-link-reader", daemon=True)
@@ -606,6 +659,7 @@ class SerialLink:
         with self._cond:
             self._state = LinkState.STOPPED
             self._in_flight.clear()
+            self._head_data = False
             self._cond.notify_all()
 
     def wait_connected(self, timeout_s: float) -> bool:
@@ -627,7 +681,8 @@ class SerialLink:
 
         ``urgent`` skips the wait for a slot (the command still counts as in flight, so replies stay
         matched). It exists for the heartbeat and the emergency stop, which must never queue behind a
-        saturated stream of MOVE commands.
+        saturated stream of MOVE commands. While the link is re-aligning after being out of sync, an urgent ESTOP is the
+        only command that is still sent (its ``!alarm:ESTOP`` reply cannot be mistaken for anything else).
 
         Raises:
             SendTimeoutError: no slot became free in time (the command was not sent).
@@ -637,7 +692,9 @@ class SerialLink:
         deadline = time.monotonic() + timeout_s
         with self._cond:
             while True:
-                if self._state is not LinkState.CONNECTED:
+                if self._state is not LinkState.CONNECTED and not (
+                    urgent and self._state is LinkState.RESYNCING and COMMANDS[command.name].ack is Ack.ESTOP_ALARM
+                ):
                     raise LinkDownError(f"the link is {self._state.value}; {command.name} was not sent")
                 if urgent or len(self._in_flight) < self._settings.max_in_flight:
                     break
@@ -647,6 +704,9 @@ class SerialLink:
                         f"{len(self._in_flight)} command(s) unacknowledged for {timeout_s:g} s; {command.name} was not sent"
                     )
                 self._cond.wait(remaining)
+            if not self._in_flight:
+                self._head_since = time.monotonic()
+                self._head_data = False
             self._in_flight.append(command)  # before the write, so a fast reply cannot beat it
             try:
                 self._transport.write(line.encode("ascii"))
@@ -665,7 +725,7 @@ class SerialLink:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            if self._state is LinkState.CONNECTED:
+            if self._state in (LinkState.CONNECTED, LinkState.RESYNCING):
                 try:
                     data = self._transport.read(self._settings.read_poll_s)
                 except ConnectionLost as exc:
@@ -674,6 +734,7 @@ class SerialLink:
                     continue
                 for item in self._framer.feed(data):
                     self._dispatch(item)
+                self._check_deadlines()
             elif self._state is LinkState.RECONNECTING:
                 self._try_reconnect()
             else:
@@ -700,6 +761,7 @@ class SerialLink:
             self._framer.reset()
             with self._cond:
                 self._in_flight.clear()
+                self._head_data = False
                 self._state = LinkState.CONNECTED
                 self._cond.notify_all()
             logger.info("reconnected after %d attempt(s)", attempts)
@@ -708,10 +770,11 @@ class SerialLink:
 
     def _connection_lost(self, reason: str) -> None:
         with self._cond:
-            if self._state is not LinkState.CONNECTED:
+            if self._state not in (LinkState.CONNECTED, LinkState.RESYNCING):
                 return
             lost = tuple(self._in_flight)
             self._in_flight.clear()
+            self._head_data = False
             retry = self._settings.reconnect is not None
             self._state = LinkState.RECONNECTING if retry else LinkState.DISCONNECTED
             self._cond.notify_all()
@@ -725,9 +788,16 @@ class SerialLink:
     # ------------------------------------------------------------------ #
 
     def _bad(self, raw: str, reason: str, alarm_code: Optional[str] = None) -> None:
+        """Report a line that cannot be used. While commands are in flight it may have been their reply: out of sync."""
         self.bad_lines += 1
         logger.warning("bad line from the ESP32 (%s): %r", reason, raw)
         self._emit(BadLine(raw, reason, alarm_code))
+        if alarm_code is not None:  # an undeclared alarm is no reply (the Commander stops the arm for it)
+            return
+        with self._cond:
+            pending = len(self._in_flight) if self._state is LinkState.CONNECTED else 0
+        if pending:
+            self._desync(f"unusable line {raw!r} ({reason}) while {pending} command(s) were in flight")
 
     def _dispatch(self, item: Frame) -> None:
         if item.error is not None:
@@ -749,6 +819,7 @@ class SerialLink:
             return
         with self._cond:
             head = self._in_flight[0] if self._in_flight else None
+            resyncing = self._state is LinkState.RESYNCING
         if isinstance(response, Alarm):
             if (
                 head is not None
@@ -760,15 +831,39 @@ class SerialLink:
             else:
                 self._emit(Unsolicited(response))
             return
+        if resyncing:
+            self._resync_reply(response)
+            return
         if head is None:
             self._bad(item.text, "a reply arrived but no command is in flight")
+            self._desync(f"{item.text!r} arrived but no command is in flight")
             return
         if isinstance(response, DataLine):
             if COMMANDS[head.name].data_line != response.name:
                 self._bad(item.text, f"data line {response.name} does not belong to {head.name}")
+                self._desync(f"data line {response.name} arrived for {head.name}")
                 return
+            if self._head_data:
+                self._desync(f"a second {response.name} data line arrived for {head.name}")
+                return
+            self._head_data = True
             self._emit(Reply(response, head, answered=False))
             return
+        if isinstance(response, ErrorResponse) and response.code is ErrorCode.UNRECOGNIZED:
+            # Every command the PC sends is declared, so error:1 can only answer a damaged (or invented) line: the replies
+            # can no longer be trusted to be one per command.
+            self._desync(f"error:1 (unrecognized command) arrived while {head.name} was the oldest command in flight")
+            return
+        if self._head_data and not (isinstance(response, Ok) and COMMANDS[head.name].data_line is not None):
+            self._desync(f"{item.text!r} arrived after the data line of {head.name}")
+            return
+        if isinstance(response, Ok):
+            if COMMANDS[head.name].ack is Ack.ESTOP_ALARM:
+                self._desync(f"ok arrived for {head.name}, which is acknowledged by its alarm")
+                return
+            if COMMANDS[head.name].data_line is not None and not self._head_data:
+                self._desync(f"ok arrived for {head.name} without its data line")
+                return
         self._release(head)
         self._emit(Reply(response, head, answered=True))
 
@@ -776,7 +871,91 @@ class SerialLink:
         with self._cond:
             if self._in_flight and self._in_flight[0] is command:
                 self._in_flight.popleft()
+                self._head_since = time.monotonic()
+                self._head_data = False
             self._cond.notify_all()
+
+    # ------------------------------------------------------------------ #
+    # Out of sync: detect, forget, re-align
+    # ------------------------------------------------------------------ #
+
+    def _check_deadlines(self) -> None:
+        """Reader thread, once per read: the oldest command's reply deadline, or the resync probe's."""
+        timeout = self._settings.reply_timeout_s
+        if timeout is None:
+            return
+        now = time.monotonic()
+        reason: Optional[str] = None
+        probe_failed = False
+        with self._cond:
+            if self._state is LinkState.CONNECTED and self._in_flight and now - self._head_since > timeout:
+                reason = f"{self._in_flight[0].name} was not answered within {timeout:g} s"
+            elif self._state is LinkState.RESYNCING and self._probe_deadline is not None and now > self._probe_deadline:
+                probe_failed = True
+        if reason is not None:
+            self._desync(reason)
+        elif probe_failed:
+            self._connection_lost(f"the resync probe was not answered within {timeout:g} s")
+
+    def _desync(self, reason: str) -> None:
+        """Forget what is in flight, tell the listeners, and start re-aligning with a probe. Reader thread only."""
+        with self._cond:
+            if self._state is not LinkState.CONNECTED:
+                return
+            lost = tuple(self._in_flight)
+            self._in_flight.clear()
+            self._head_data = False
+            self._state = LinkState.RESYNCING
+            names = {command.name for command in lost}
+            # A probe whose reply cannot be confused with a stale one: a data line of a kind that was not in flight.
+            self._probe = Command(_INFO if _INFO not in names else (_POS if _POS not in names else _INFO), {})
+            self._probe_data_seen = False
+            self._probe_deadline = None
+            self._resync_discarded = 0
+            self._cond.notify_all()
+        logger.error("serial link OUT OF SYNC: %s (%d command(s) in flight, outcome unknown)", reason, len(lost))
+        self._emit(Desynced(reason=reason, lost=lost))  # the Commander's ESTOP goes on the wire before the probe
+        self._send_probe()
+
+    def _send_probe(self) -> None:
+        timeout = self._settings.reply_timeout_s
+        lost_reason: Optional[str] = None
+        with self._cond:
+            if self._state is not LinkState.RESYNCING or self._probe is None:
+                return
+            line = frame(self._probe.encode())
+            try:
+                self._transport.write(line.encode("ascii"))
+            except ConnectionLost as exc:
+                lost_reason = str(exc)
+            else:
+                self._probe_deadline = None if timeout is None else time.monotonic() + timeout
+                logger.info("resync probe -> %s", line.strip())
+        if lost_reason is not None:
+            self._connection_lost(lost_reason)
+
+    def _resync_reply(self, response: Response) -> None:
+        """A reply while re-aligning: stale until the probe's own data line, and then its ok ends the resync."""
+        probe = self._probe
+        assert probe is not None
+        if isinstance(response, DataLine) and response.name == probe.name and not self._probe_data_seen:
+            self._probe_data_seen = True
+            return
+        if isinstance(response, Ok) and self._probe_data_seen:
+            with self._cond:
+                self._in_flight.clear()  # an ESTOP sent meanwhile: its alarm is not a reply to anything that follows
+                self._head_data = False
+                self._head_since = time.monotonic()
+                self._state = LinkState.CONNECTED
+                self._probe = None
+                self._probe_deadline = None
+                discarded = self._resync_discarded
+                self._cond.notify_all()
+            logger.warning("serial link back in step (%d stale reply line(s) discarded)", discarded)
+            self._emit(Resynced(discarded=discarded))
+            return
+        self._resync_discarded += 1
+        logger.info("stale reply discarded while re-aligning: %s", response)
 
     def _emit(self, message: LinkMessage) -> None:
         with self._cond:

@@ -13,7 +13,7 @@ written next to it in the file.
 - Per-machine values (Stockfish path, serial port) are overridden in `config/local.yaml` (git-ignored); the
   `STOCKFISH_PATH` environment variable comes first. Neither is shown here.
 
-176 values, 66 of them assumed.
+250 values, 94 of them assumed.
 
 ## geometry
 
@@ -46,11 +46,13 @@ written next to it in the file.
 | `pins.joint2.ena` | `26` |  |  | `kTb6600Ena2` | TB6600 #2 ENA- (joint 2, beta) |
 | `pins.joint2.dir` | `25` |  |  | `kTb6600Dir2` | TB6600 #2 DIR- |
 | `pins.joint2.pul` | `33` |  |  | `kTb6600Pul2` | TB6600 #2 PUL- |
-| `pins.z_motor.pwm` | `4` |  |  | `kL298Ena` | L298 ENA: Z motor PWM |
-| `pins.z_motor.in1_raise` | `18` |  |  | `kL298In1` | L298 IN1: raise direction |
-| `pins.z_motor.in2_lower` | `19` |  |  | `kL298In2` | L298 IN2: lower direction |
-| `pins.i2c.sda` | `21` |  |  | `kI2cSda` | ADS1115 SDA |
-| `pins.i2c.scl` | `22` |  |  | `kI2cScl` | ADS1115 SCL |
+| `pins.z_motor.en` | `4` |  |  | `kA4988En` | A4988 EN of the Z stepper (LOW = driver on) |
+| `pins.z_motor.step` | `18` |  |  | `kA4988Step` | A4988 STEP of the Z stepper |
+| `pins.z_motor.dir` | `19` |  |  | `kA4988Dir` | A4988 DIR of the Z stepper |
+| `pins.i2c.sda` | `21` |  |  | `kI2cSda` | AS5600 #1 (alpha) SDA (ESP32 bus Wire) |
+| `pins.i2c.scl` | `22` |  |  | `kI2cScl` | AS5600 #1 (alpha) SCL |
+| `pins.i2c2.sda` | `16` |  |  |  | AS5600 #2 (beta) SDA (ESP32 bus Wire1; the pin printed RX2) |
+| `pins.i2c2.scl` | `17` |  |  |  | AS5600 #2 (beta) SCL (the pin printed TX2) |
 | `pins.servo_pwm` | `32` |  |  | `kServoPwm` | SG90 gripper servo PWM |
 | `pins.limit_top` | `35` |  |  | `kLimitTop` | limit switch #1 (TOP): input only, external pull-down |
 | `pins.limit_bottom` | `34` |  |  | `kLimitBottom` | limit switch #2 (BOTTOM): input only, external pull-down |
@@ -67,8 +69,8 @@ written next to it in the file.
 | `electrical.tb6600.ena_level_driver_disabled` | `LOW` |  |  | `kTb6600EnaLevelDisabled` | ENA GPIO level that disables the driver (DISABLE pulls the GPIO to it) |
 | `electrical.tb6600.low_active_enables_stepper` | `false` |  |  |  | Documents the ENA polarity (false: HIGH = driver enabled). The firmware drives the ENA pins itself and does not call FastAccelStepper setEnablePin() (it would disable the driver at boot), so nothing reads this key yet. |
 | `electrical.tb6600.auto_enable` | `false` |  |  |  | FastAccelStepper setAutoEnable(auto_enable) |
-| `electrical.tb6600.joint1_dir_high_counts_up` | `true` |  | yes | `kJoint1DirHighCountsUp` | joint 1 (alpha): true = DIR GPIO HIGH makes the step count (and the angle) go up; wrong polarity turns the joint the wrong way |
-| `electrical.tb6600.joint2_dir_high_counts_up` | `true` |  | yes | `kJoint2DirHighCountsUp` | joint 2 (beta): true = DIR GPIO HIGH makes the step count (and the angle) go up |
+| `electrical.tb6600.joint1_dir_high_counts_up` | `true` |  | yes | `kJoint1DirHighCountsUp` | joint 1 (alpha, q1): true = the "+" steps (DIR- LOW) turn the joint clockwise seen from above (the angle goes down); false = counter-clockwise. The wrong value turns the joint the wrong way. false: both encoders grow clockwise (seen by the operator) and shrink with "+" steps (measured 2026-12-02) |
+| `electrical.tb6600.joint2_dir_high_counts_up` | `true` |  | yes | `kJoint2DirHighCountsUp` | joint 2 (beta, q2): the same rule as joint 1 |
 | `electrical.limit_switches.contact` | `NC` |  |  |  | normally closed contact: COM to 3V3, NC to the signal pin (a broken wire reads as actuated) |
 | `electrical.limit_switches.com_connected_to` | `3V3` |  |  |  | what the COM terminal is wired to |
 | `electrical.limit_switches.external_pulldown_ohm` | `10000` | ohm |  |  | external pull-down resistor on D34 / D35 |
@@ -81,8 +83,8 @@ written next to it in the file.
 | `electrical.ads1115.addr_pin_tied_to` | `GND` |  |  |  | what the ADDR pin is wired to |
 | `electrical.ads1115.pga_full_scale_v` | `4.096` | V |  | `kAds1115PgaFullScaleV` | PGA full scale (+/- this voltage); one of 6.144, 4.096, 2.048, 1.024, 0.512, 0.256 (4.096 = PGA code 001) |
 | `electrical.ads1115.enabled` | `true` |  |  | `kAds1115Enabled` | BENCH ONLY. false = the ADS1115 is never read: no !alarm:SENSOR_FAULT, SA and SB of POS stay 0, and a HOME that moves the joints is error:4 (it needs the AS5600 angles). Use it to bring up the joints, Z and the servo before the sensors are wired. true is the SPEC behaviour. |
-| `electrical.ads1115.data_rate_sps` | `128` |  | yes | `kAds1115DataRateSps` | conversion rate of the single-shot reads; one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second |
-| `electrical.ads1115.i2c_clock_hz` | `100000` | Hz | yes | `kI2cClockHz` | I2C clock (D21 SDA, D22 SCL) |
+| `electrical.ads1115.data_rate_sps` | `860` |  |  | `kAds1115DataRateSps` | conversion rate of the single-shot reads (860 as in the bench test); one of 8, 16, 32, 64, 128, 250, 475, 860 samples per second |
+| `electrical.ads1115.i2c_clock_hz` | `100000` | Hz |  | `kI2cClockHz` | I2C clock (D21 SDA, D22 SCL) |
 | `electrical.ads1115.i2c_timeout_ms` | `5` | ms | yes | `kI2cTimeoutMs` | longest a single I2C transaction may block the loop (the Wire timeout); keep it far below no_answer_fault_ms |
 | `electrical.ads1115.no_answer_fault_ms` | `500` | ms | yes | `kSensorNoAnswerMs` | no completed conversion for this long (the chip does not answer, a wire is cut, the bus hangs) raises !alarm:SENSOR_FAULT |
 | `electrical.as5600.output_mode` | `analog` |  |  |  | analog output mode |
@@ -95,34 +97,32 @@ written next to it in the file.
 | `electrical.as5600.r_fault_low` | `0.02` |  |  | `kSensorRMin` | r below this value raises !alarm:SENSOR_FAULT |
 | `electrical.as5600.r_fault_high` | `0.98` |  |  | `kSensorRMax` | r above this value raises !alarm:SENSOR_FAULT |
 | `electrical.as5600.vdd_min_v` | `2.5` | V | yes | `kSensorVddMinV` | lowest Vdd (ADS1115 A2) the firmware accepts; below it r = V_OUT / V_A2 means nothing and the read is a SENSOR_FAULT |
-| `electrical.as5600.system_error_deg` | `1.0` | deg |  |  | sensor system error, about +/- this angle: used only for lost-step detection and homing |
+| `electrical.as5600.system_error_deg` | `1.0` | deg |  | `kSensorSystemErrorDeg` | sensor system error, about +/- this angle: used only for lost-step detection and homing |
 | `electrical.as5600.joint1_alpha_k` | `1.0` |  | yes | `kSensorAlphaK` | AS5600 #1 (alpha): theta = k * r * 360 + b. k scales (and may flip) the direction; calibration = edit k and b here, run python -m tools.gen_all and flash again (there is no protocol command for it) |
 | `electrical.as5600.joint1_alpha_b_deg` | `0.0` | deg | yes | `kSensorAlphaBDeg` | AS5600 #1 (alpha): the offset b of theta = k * r * 360 + b |
 | `electrical.as5600.joint2_beta_k` | `1.0` |  | yes | `kSensorBetaK` | AS5600 #2 (beta): theta = k * r * 360 + b (same rule as alpha) |
-| `electrical.as5600.joint2_beta_b_deg` | `0.0` | deg | yes | `kSensorBetaBDeg` | AS5600 #2 (beta): the offset b of theta = k * r * 360 + b |
+| `electrical.as5600.joint2_beta_b_deg` | `-135.0` | deg | yes | `kSensorBetaBDeg` | AS5600 #2 (beta): the offset b of theta = k * r * 360 + b. The sensor reads inside one turn, (b, b + 360) for k = 1, so b must put the whole joint range (motion.joint_limits, plus system_error_deg) inside that window: beta goes down to -19.3 deg, which b = 0 would read as ~341 deg. The loader refuses a b, k that does not cover the limits. Placeholder until calibrated. |
 | `electrical.as5600.average_samples` | `8` |  | yes | `kSensorAverageSamples` | how many complete scans (A0, A1, A2) are averaged into one reading; a reading is published every this many scans |
-| `electrical.z_axis.driver` | `L298` |  |  |  | Z motor driver |
-| `electrical.z_axis.pwm_frequency_hz` | `10000` | Hz |  | `kZMotorPwmHz` | Z motor PWM frequency (about 10 kHz) |
+| `electrical.z_axis.driver` | `A4988` |  |  |  | Z motor driver: Nema17 stepper on an A4988 (firmware stepper 3, "ST 3"); the firmware stops Z on the TOP / BOTTOM switch itself |
+| `electrical.z_axis.full_steps_per_rev` | `200` |  |  |  | full steps per turn of the Z Nema17 |
+| `electrical.z_axis.microstepping` | `16` |  |  |  | A4988 microstepping set by MS1 / MS2 / MS3 (all three at 3V3 = 16) |
+| `electrical.z_axis.raise_dir_high` | `true` |  | yes |  | DIR level that RAISES Z (toward the TOP switch); sent to the firmware as "ST 3 FWD". Flip it if "Nâng Z" lowers Z (no reflash needed) |
+| `electrical.z_axis.speed_steps_s` | `3200` | steps/s | yes |  | Z speed of a ZUP / ZDOWN move (firmware limit 8000 steps/s) |
+| `electrical.z_axis.eased_speed_steps_s` | `800` | steps/s | yes |  | Z speed near the end of a move (eased, so the carriage meets the limit switch gently) |
+| `electrical.z_axis.home_speed_steps_s` | `1600` | steps/s | yes |  | Z speed while homing raises Z to the top switch ("raise slowly") |
+| `electrical.z_axis.accel_steps_s2` | `8000` | steps/s^2 | yes |  | Z acceleration and deceleration |
 | `electrical.z_axis.timeout_factor` | `1.5` |  |  | `kZTimeoutFactor` | per-move Z timeout = this factor x the full-travel time |
-| `electrical.z_axis.full_travel_ms` | `5000` | ms | yes | `kZFullTravelMs` | full Z travel time TOP <-> BOTTOM, measured at assembly (SPEC 13); null = not measured yet |
-| `electrical.z_axis.pwm_resolution_bits` | `8` | bits | yes | `kZMotorPwmResolutionBits` | PWM resolution of the Z motor LEDC channel |
-| `electrical.z_axis.ledc_channel` | `0` |  | yes | `kZMotorLedcChannel` | LEDC channel of the Z motor PWM (must use a different timer than the servo: channel c uses timer (c / 2) % 4) |
-| `electrical.z_axis.duty_start_percent` | `40` | % | yes | `kZDutyStartPercent` | Z motor duty at the start of a move, in percent of full PWM; the duty ramps from here to duty_peak_percent |
-| `electrical.z_axis.duty_peak_percent` | `70` | % | yes | `kZDutyPeakPercent` | Z motor duty at the end of the ramp, in percent of full PWM |
-| `electrical.z_axis.duty_ramp_ms` | `500` | ms | yes | `kZDutyRampMs` | time the duty takes to ramp from duty_start_percent to duty_peak_percent |
-| `electrical.z_axis.duty_eased_percent` | `40` | % | yes | `kZDutyEasedPercent` | Z motor duty near the end of the travel (eased, so the carriage meets the limit switch gently), in percent |
-| `electrical.z_axis.ease_after_travel_percent` | `80` | % | yes | `kZEaseAfterTravelPercent` | the duty drops to duty_eased_percent once a move has run this share of full_travel_ms, in percent |
-| `electrical.z_axis.reverse_settle_ms` | `100` | ms | yes | `kZReverseSettleMs` | THE Z REVERSAL RULE (ZUP, ZDOWN and the Z part of HOME): a Z command that arrives while Z moves the other way first brakes Z (ENA fully on, IN1 equal IN2) and waits this long before the motor is driven the other way (the motor and the carriage must stand still before the L298 reverses it); 0 = reverse at once. The ramp and the timeout of the new move start with the motor |
-| `electrical.z_axis.home_duty_percent` | `35` | % | yes | `kZHomeDutyPercent` | Z motor duty while HOME raises Z to the top switch ("raise slowly"), in percent of full PWM: constant, no ramp, no easing |
-| `electrical.z_axis.home_timeout_factor` | `3.0` |  | yes | `kZHomeTimeoutFactor` | HOME's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT |
-| `electrical.z_axis.motor_pins_boot_level` | `LOW` |  |  | `kZMotorPinsBootLevel` | level of the three L298 pins (ENA, IN1, IN2) at boot, so Z cannot move before a command (SPEC 10.2); only LOW |
+| `electrical.z_axis.full_travel_ms` | `5000` | ms | yes | `kZFullTravelMs` | full Z travel time TOP <-> BOTTOM at speed_steps_s, measured at assembly (SPEC 13; the automatic hardware test prints it); null = not measured yet |
+| `electrical.z_axis.ease_after_travel_percent` | `80` | % | yes | `kZEaseAfterTravelPercent` | the speed drops to eased_speed_steps_s once a move has run this share of full_travel_ms, in percent |
+| `electrical.z_axis.reverse_settle_ms` | `100` | ms | yes | `kZReverseSettleMs` | a Z move against the running one first stops Z and waits this long before it turns the other way; 0 = reverse at once |
+| `electrical.z_axis.home_timeout_factor` | `3.0` |  | yes | `kZHomeTimeoutFactor` | homing's Z phase gives up after this factor x full_travel_ms (it is slower than a ZUP) and raises !alarm:Z_TIMEOUT |
 | `electrical.servo.model` | `SG90` |  |  |  | gripper servo model |
 | `electrical.servo.pwm_frequency_hz` | `50` | Hz |  | `kServoPwmHz` | servo PWM frequency |
 | `electrical.servo.pulse_at_0_deg_us` | `500` | us | yes | `kServoPulseMinUs` | pulse width at 0 degrees (the lower pulse limit: the servo is never driven with a shorter pulse) |
-| `electrical.servo.pulse_at_180_deg_us` | `2500` | us | yes | `kServoPulseMaxUs` | pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse) |
+| `electrical.servo.pulse_at_180_deg_us` | `2400` | us |  | `kServoPulseMaxUs` | pulse width at 180 degrees (the upper pulse limit: the servo is never driven with a longer pulse) |
 | `electrical.servo.angle_min_deg` | `0.0` | deg | yes | `kServoAngleMinDeg` | smallest GRIP angle the firmware accepts (a GRIP below it is error:2); the gripper may hit its mechanical stop before 0 |
 | `electrical.servo.angle_max_deg` | `180.0` | deg | yes | `kServoAngleMaxDeg` | largest GRIP angle the firmware accepts (a GRIP above it is error:2); the gripper may hit its mechanical stop before 180 |
-| `electrical.servo.pwm_resolution_bits` | `16` | bits | yes | `kServoPwmResolutionBits` | PWM resolution of the servo LEDC channel |
+| `electrical.servo.pwm_resolution_bits` | `14` | bits |  | `kServoPwmResolutionBits` | PWM resolution of the servo LEDC channel |
 | `electrical.servo.ledc_channel` | `2` |  | yes | `kServoLedcChannel` | LEDC channel of the servo PWM (must use a different timer than the Z motor) |
 | `electrical.servo.separate_5v_supply` | `true` |  |  |  | the servo has its own 5 V supply |
 | `electrical.servo.common_gnd_with_esp32` | `true` |  |  |  | the servo GND is common with the ESP32 GND |
@@ -150,10 +150,11 @@ written next to it in the file.
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `motion.max_speed_deg_s` | `30.0` | deg/s | yes | `kMaxSpeedDegPerS` | maximum joint speed (SPEC 13); a MOVE with a larger F is error:2; null = not decided (every MOVE is then error:2) |
-| `motion.max_accel_deg_s2` | `60.0` | deg/s^2 | yes | `kMaxAccelDegPerS2` | maximum joint acceleration (SPEC 13); an ACCEL with a larger S is error:2; it is also the acceleration used before the first ACCEL; null = not decided (every MOVE and ACCEL is then error:2) |
+| `motion.max_speed_deg_s` | `900.0` | deg/s | yes | `kMaxSpeedDegPerS` | maximum joint speed (SPEC 13); a MOVE with a larger F is error:2; null = not decided (every MOVE is then error:2). 900 = 8000 steps/s of the bench test firmware (its 20 kHz timer limit) at 3200 steps/rev; a ceiling, not the speed the robot runs at (commander.*) |
+| `motion.max_accel_deg_s2` | `337.5` | deg/s^2 | yes | `kMaxAccelDegPerS2` | maximum joint acceleration (SPEC 13); an ACCEL with a larger S is error:2; it is also the acceleration used before the first ACCEL; null = not decided (every MOVE and ACCEL is then error:2). 337.5 = the 3000 steps/s^2 default of the bench test |
 | `motion.direction_change_delay_us` | `20` | us | yes | `kDirectionChangeDelayUs` | delay after a direction change, because the TB6600 DIR opto is slow (SPEC 10.2); null = not decided |
 | `motion.step_loss_threshold_deg` | `3.0` | deg | yes | `kStepLossThresholdDeg` | lost-step threshold, "start at 3 degrees" (SPEC 13) |
+| `motion.home_joints_timeout_ms` | `3000` | ms | yes | `kHomeJointsTimeoutMs` | The joint part of HOME (wait until both joints are at rest, then until the sensors publish a reading taken after that) gives up after this long, counted from the end of the Z part, and raises !alarm:SENSOR_FAULT (no done, not homed): without a limit a joint that never comes to rest, or a scanner that stalls, would leave HOME hanging for ever |
 | `motion.trajectory_step_mm` | `2.0` | mm |  |  | longest segment of a straight-line trajectory (SPEC 6.3: default 2 mm) |
 | `motion.singularity_margin_deg` | `15.0` | deg |  |  | smallest singularity margin mu allowed at every pick point and trajectory point (SPEC 6.2) |
 | `motion.joint_limits.alpha_min_deg` | `77.0` | deg | yes | `kJointAlphaMinDeg` | soft limit of joint alpha, low end; null = not known (all four limits are set together or not at all) |
@@ -161,27 +162,29 @@ written next to it in the file.
 | `motion.joint_limits.beta_min_deg` | `-19.3` | deg | yes | `kJointBetaMinDeg` | soft limit of joint beta, low end |
 | `motion.joint_limits.beta_max_deg` | `122.4` | deg | yes | `kJointBetaMaxDeg` | soft limit of joint beta, high end |
 | `motion.bench_move_without_homing` | `false` |  |  | `kBenchMoveWithoutHoming` | BENCH ONLY. true lets MOVE run without homing (only the homed part of check 4 of SPEC 5.2 is skipped; the Z-at-TOP part applies from stage 4b-2). Use it to turn a joint by hand-sized steps before homing exists. false (the default) is the SPEC behaviour. |
+| `motion.jog_max_step_deg` | `10.0` | deg |  | `kJogMaxStepDeg` | Largest step of one JOG (the relative manual move of the Manual tab, SPEC 5.1): it needs neither homing nor the AS5600 sensors, so before homing the soft limits cannot be checked and this cap is what keeps one button press small. Every gui.maintenance.jog_steps_deg must fit under it. null = every JOG is refused (error:2). |
 
 ## firmware
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `firmware.version` | `4b-s5` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
+| `firmware.version` | `4b-s6` |  |  | `kFirmwareVersion` | FW= of the INFO reply: one token, no spaces, no '=' |
 
 ## commander
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
 | `commander.move_speed_deg_s` | `20.0` | deg/s | yes |  | F of every MOVE |
+| `commander.jog_speed_deg_s` | `5.0` | deg/s | yes |  | F of a manual jog step (Maintenance tab); slow on purpose, and not above motion.max_speed_deg_s; null = jogging is refused |
 | `commander.acceleration_deg_s2` | `40.0` | deg/s^2 | yes |  | ACCEL S= sent before each chain; null = no ACCEL is sent |
 | `commander.ping_interval_ms` | `500` | ms | yes |  | PING interval (well below timeouts.heartbeat_timeout_ms) |
 | `commander.grip_settle_ms` | `400` | ms | yes |  | the servo gives no feedback: wait this long after a GRIP |
-| `commander.start_tolerance_deg` | `null` | deg | yes |  | how far the arm may be from the first point of a chain (the AS5600 is about +/- 1 degree) |
-| `commander.reply_timeout_ms` | `null` | ms | yes |  | how long an ok may take |
-| `commander.done_timeout_ms` | `null` | ms | yes |  | how long a done may take (HOME, ZUP, ZDOWN, WAIT): above the Z timeout |
-| `commander.send_timeout_ms` | `null` | ms | yes |  | how long a send may wait for a free in-flight slot |
-| `commander.queue_retry_ms` | `null` | ms | yes |  | pause before a MOVE refused with error:3 (queue full) is sent again |
-| `commander.queue_full_timeout_ms` | `null` | ms | yes |  | give up (and stop the chain) when the queue stays full this long |
+| `commander.start_tolerance_deg` | `2.0` | deg | yes |  | how far the arm may be from the first point of a chain (the AS5600 is about +/- 1 degree) |
+| `commander.reply_timeout_ms` | `2000` | ms | yes |  | how long an ok may take |
+| `commander.done_timeout_ms` | `20000` | ms | yes |  | how long a done may take (HOME, ZUP, ZDOWN, WAIT): above the Z timeout |
+| `commander.send_timeout_ms` | `2000` | ms | yes |  | how long a send may wait for a free in-flight slot |
+| `commander.queue_retry_ms` | `50` | ms | yes |  | pause before a MOVE refused with error:3 (queue full) is sent again |
+| `commander.queue_full_timeout_ms` | `5000` | ms | yes |  | give up (and stop the chain) when the queue stays full this long |
 | `commander.clock_poll_ms` | `50` | ms |  |  | waits wake this often to re-read the clock, so an injected clock can end them |
 
 ## link
@@ -190,9 +193,10 @@ written next to it in the file.
 |---|---|---|---|---|---|
 | `link.max_in_flight` | `3` |  |  |  | unacknowledged commands in flight (SPEC 5.3: only a few); must not exceed serial.queue_depth |
 | `link.read_poll_ms` | `50` | ms |  |  | how often the reader thread looks at the stop flag |
-| `link.write_timeout_ms` | `null` | ms | yes |  | write timeout of the real serial port; null = not decided |
-| `link.reconnect_interval_ms` | `null` | ms |  |  | pause between reconnect attempts; null = the link does not reconnect |
-| `link.reconnect_max_attempts` | `null` |  |  |  | reconnect attempts before giving up; null = retry forever (only used when reconnect_interval_ms is set) |
+| `link.reply_timeout_ms` | `1000` | ms | yes |  | how long the oldest unanswered command may wait for its ok / error before the link declares itself out of sync (replies are matched by order, so a lost reply would shift every later one): the link then drops what is in flight, the Commander stops the arm, and the link re-aligns itself with a probe (INFO) before it sends again. The same time bounds the probe. |
+| `link.write_timeout_ms` | `500` | ms | yes |  | write timeout of the real serial port; null = not decided |
+| `link.reconnect_interval_ms` | `1000` | ms |  |  | pause between reconnect attempts; null = the link does not reconnect |
+| `link.reconnect_max_attempts` | `10` |  |  |  | reconnect attempts before giving up; null = retry forever (only used when reconnect_interval_ms is set) |
 | `link.raw_preview_bytes` | `24` | bytes |  |  | how many bytes of an over-long line are kept for the log |
 
 ## simulator
@@ -201,16 +205,16 @@ written next to it in the file.
 |---|---|---|---|---|---|
 | `simulator.firmware_version` | `sim` |  |  |  | FW= the simulator answers to INFO: one token |
 | `simulator.poll_ms` | `2` | ms |  |  | how often the serving thread wakes to run its timers |
-| `simulator.home_joints_ms` | `null` | ms |  |  | time the simulated joint homing takes; null = not decided (a SimConfig needs it) |
-| `simulator.initial_alpha_deg` | `null` | deg |  |  | simulated power-up angle of joint alpha; null = not decided |
-| `simulator.initial_beta_deg` | `null` | deg |  |  | simulated power-up angle of joint beta; null = not decided |
+| `simulator.home_joints_ms` | `300` | ms |  |  | time the simulated joint homing takes; null = not decided (a SimConfig needs it) |
+| `simulator.initial_alpha_deg` | `163.6` | deg |  |  | simulated power-up angle of joint alpha; null = not decided |
+| `simulator.initial_beta_deg` | `16.4` | deg |  |  | simulated power-up angle of joint beta; null = not decided |
 | `simulator.initial_z` | `TOP` |  |  |  | simulated Z position at power-up: TOP or BOTTOM |
 
 ## engine
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
 |---|---|---|---|---|---|
-| `engine.path` | `stockfish` |  |  |  | Stockfish executable (a per-machine path belongs in config/local.yaml or STOCKFISH_PATH) |
+| `engine.path` | `stockfish/stockfish-windows-x86-64-universal.exe` |  |  |  | Stockfish executable. The default is the Stockfish shipped in the project folder, so the copied folder runs on any Windows PC. A relative path with a folder in it is read from the project folder (not from where the program is started); a bare name (stockfish) is looked up on PATH; config/local.yaml or STOCKFISH_PATH can still point one machine somewhere else |
 | `engine.answer_margin_ms` | `5000` | ms |  |  | extra time allowed on top of the think time before the engine counts as not answering |
 | `engine.max_restarts` | `1` |  |  |  | engine restarts before giving up |
 | `engine.default_mode` | `amateur` |  |  |  | mode used when none is chosen (beginner, amateur, player, master or grandmaster) |
@@ -255,6 +259,90 @@ written next to it in the file.
 | `layout.park.y_mm` | `120.0` | mm | yes |  | y of the park position, outside the camera view |
 | `layout.reserve_pieces` | `["Q", "R", "B", "N"]` |  | yes |  | spare piece of each reserve slot, in slot order (Q, R, B or N) |
 
+## correction_map
+
+| Key | Value | Unit | Assumed | Firmware constant | Description |
+|---|---|---|---|---|---|
+| `correction_map.file` | `data/correction_map.json` |  |  |  | where the offsets are saved, relative to the repository root |
+| `correction_map.max_offset_mm` | `3.0` | mm | yes |  | largest offset the map may hold on either axis; below half a square, so a correction can never move a target onto the neighbouring square |
+| `correction_map.learn_gain` | `0.5` |  | yes |  | share of a measured landing error that one CorrectionMap.learn() takes back (1 = all of it, small = slow and noise tolerant) |
+
+## vision
+
+| Key | Value | Unit | Assumed | Firmware constant | Description |
+|---|---|---|---|---|---|
+| `vision.camera.device_index` | `0` |  | yes |  | which camera to open; null = not chosen yet (the camera manager refuses to open). Resolving a camera by its device name needs an operating system device list, which belongs to the GUI (phase 7); the manager takes an index. |
+| `vision.camera.frame_width_px` | `1920` | px | yes |  | requested frame width |
+| `vision.camera.frame_height_px` | `1080` | px | yes |  | requested frame height |
+| `vision.camera.fps_hz` | `30` | Hz | yes |  | requested frame rate |
+| `vision.camera.lost_frame_timeout_ms` | `1000` | ms | yes |  | no new frame for this long = the camera is lost (msg.camera_lost, FSM alarm CAMERA_LOST) |
+| `vision.camera.reopen_interval_ms` | `1000` | ms | yes |  | pause between attempts to reopen a lost camera |
+| `vision.camera.read_poll_ms` | `5` | ms |  |  | how often the capture thread looks at its stop flag while it waits for a frame |
+| `vision.camera.lock_auto_adjust` | `true` |  |  |  | SPEC 8.1: turn off auto exposure, auto white balance and autofocus once the camera is open, so the brightness the OpenCV fallback compares does not drift (false = leave the camera's automatic adjustment on). Best effort: a camera or backend that refuses a property only gets a warning in the log, and the log line "camera locked" lists the values the camera kept |
+| `vision.camera.lock_after_frames` | `30` |  | yes |  | frames read and dropped after opening, before the lock, so the automatic adjustment has settled on the scene first |
+| `vision.camera.exposure` | `null` |  | yes |  | exposure to lock, in the backend's own units (DirectShow: about log2 of seconds, for example -6); null = keep the value the automatic exposure settled on. Copy it from the "camera locked" log line to get the same picture on every start |
+| `vision.camera.white_balance_temperature` | `null` |  | yes |  | white balance temperature to lock, in the backend's own units (usually kelvin, for example 4500); null = keep the settled value |
+| `vision.camera.focus` | `null` |  | yes |  | focus to lock, in the backend's own units; null = keep the value the autofocus settled on |
+| `vision.calibration.dir` | `data/calibration` |  |  |  | folder of the camera calibration (intrinsics and the board homography) |
+| `vision.calibration.file` | `calibration.json` |  |  |  | calibration file name inside dir |
+| `vision.calibration.empty_file` | `empty_board.png` |  |  |  | camera frame of the empty board, saved by the Calibration tab; the OpenCV fallback rectifies it into its empty-square reference |
+| `vision.calibration.corner_margin_squares` | `0.25` |  | yes |  | the four board corners are clicked on the playing area; this much of a square around each corner is still accepted when a square is assigned (a piece foot just outside the grid) |
+| `vision.calibration.intrinsics.pattern_columns` | `9` |  | yes |  | inner corners of the printed checkerboard along one side, as OpenCV counts them (a board of 10 x 7 squares has 9 x 6) |
+| `vision.calibration.intrinsics.pattern_rows` | `6` |  | yes |  | inner corners along the other side |
+| `vision.calibration.intrinsics.square_mm` | `25.0` | mm | yes |  | side of one square of the printed checkerboard |
+| `vision.calibration.intrinsics.min_poses` | `20` |  | yes |  | poses the Calibration tab needs before it computes the intrinsics (SPEC 8.1: at least 20) |
+| `vision.calibration.intrinsics.min_pose_change_px` | `25.0` | px | yes |  | a new pose must move the corners by at least this much (mean over the corners) from every pose already kept, so the same pose twice does not count |
+| `vision.calibration.intrinsics.max_rms_px` | `1.0` | px | yes |  | reprojection error (RMS) above which the Calibration tab calls the result poor |
+| `vision.yolo.model_file` | `null` |  | yes |  | model file (.pt or .onnx) loaded at INIT; null = no model chosen (the OpenCV fallback is offered instead) |
+| `vision.yolo.classes_file` | `data/models/yolo/classes.yaml` |  |  |  | classes file next to the models: the 14 class names in the exact order of SPEC 8.2 |
+| `vision.yolo.min_confidence` | `0.25` |  | yes |  | detections below this confidence are dropped |
+| `vision.yolo.trusted_confidence` | `0.5` |  | yes |  | a square counts as trusted for the Move Detector only at or above this confidence (occluded, lifted or blurred pieces score lower) |
+| `vision.fallback.warp_square_px` | `64` | px | yes |  | side of one square in the rectified (top-down) image the fallback compares |
+| `vision.fallback.center_crop_percent` | `50` | % | yes |  | the centre of each square that is compared with the empty-board reference (the border of the square is skipped), as a share of its side |
+| `vision.fallback.occupied_min_difference` | `0.12` |  | yes |  | mean absolute difference (0 to 1) between a square and the empty reference above which the square is occupied |
+| `vision.fallback.white_min_brightness` | `0.5` |  | yes |  | brightness (0 to 1) of the piece top above which an occupied square is a white piece, below it a black one |
+| `vision.move_detector.max_mismatch_squares` | `2` |  | yes |  | trusted squares the best hypothesis may disagree with (SPEC 8.3: at least 62 of 64 matching) |
+| `vision.move_detector.min_trusted_squares` | `56` |  | yes |  | the best hypothesis is only accepted when at least this many squares are trusted (a covered board proves nothing) |
+| `vision.move_detector.score_margin_squares` | `2` |  | yes |  | the best hypothesis must beat the second best by this many squares |
+| `vision.move_detector.stable_frames` | `15` |  | yes |  | the same move must be seen in this many frames in a row (about one second at 15 frames per second) |
+| `vision.move_detector.no_match_warn_ms` | `10000` | ms | yes |  | nothing matches for this long: warn the operator |
+
+## gui
+
+| Key | Value | Unit | Assumed | Firmware constant | Description |
+|---|---|---|---|---|---|
+| `gui.window.min_width_px` | `1280` | px |  |  | smallest window the layout is designed for (SPEC 11.1: at least 1280 x 720); the window scales above it |
+| `gui.window.min_height_px` | `720` | px |  |  | smallest window height, see min_width_px |
+| `gui.font.base_px` | `14` | px |  |  | text size of every widget |
+| `gui.font.title_px` | `18` | px |  |  | text size of headings, the status line and the tab titles |
+| `gui.font.coordinate_px` | `12` | px |  |  | text size of the file letters and rank digits around the virtual board |
+| `gui.board.min_square_px` | `36` | px |  |  | the virtual board is never drawn smaller than this per square |
+| `gui.board.margin_px` | `24` | px |  |  | room around the squares for the file letters and rank digits |
+| `gui.board.highlight_pen_px` | `4` | px |  |  | line width of the highlight frame (last move, selected square, suspect squares) |
+| `gui.board.piece_scale` | `0.8` |  |  |  | height of a piece symbol as a share of a square (0 to 1) |
+| `gui.camera_view.min_width_px` | `480` | px |  |  | the camera view is never narrower than this |
+| `gui.camera_view.refresh_ms` | `66` | ms |  |  | how often the camera view takes the newest frame (older frames are dropped) |
+| `gui.camera_view.overlay_pen_px` | `2` | px |  |  | line width of the grid and corner overlays drawn on the camera image |
+| `gui.camera_view.corner_marker_px` | `8` | px |  |  | radius of the dots that mark the board corners on the camera image |
+| `gui.panel.width_px` | `360` | px |  |  | width of the control widget on the right of the Play tab |
+| `gui.panel.estop_height_px` | `56` | px |  |  | height of the Emergency Stop button (large on purpose) |
+| `gui.panel.move_list_min_px` | `48` | px |  |  | the move list is never shorter than this, so the buttons above it keep their size on a small window |
+| `gui.status.message_ms` | `8000` | ms |  |  | how long a notice (refused request, engine restart, ...) stays in the status line |
+| `gui.log.max_lines` | `2000` |  |  |  | lines kept in the Log tab; the oldest are dropped |
+| `gui.demo.step_ms` | `400` | ms |  |  | pause between the steps of the demo session (--demo), so each state can be seen; 0 = no pause |
+| `gui.announce.check_ms` | `1400` | ms |  |  | how long the "check" banner stays on the board before it fades out (the end-of-game banner stays until the next game) |
+| `gui.announce.fade_ms` | `260` | ms |  |  | time a banner takes to fade in, and again to fade out |
+| `gui.announce.title_px` | `44` | px |  |  | text size of the banner title (the subtitle uses gui.font.title_px) |
+| `gui.announce.confetti_count` | `90` |  |  |  | confetti pieces thrown when the human wins |
+| `gui.announce.confetti_ms` | `3200` | ms |  |  | how long the confetti falls |
+| `gui.announce.frame_ms` | `16` | ms |  |  | time between two frames of the confetti |
+| `gui.tools.field_width_px` | `110` | px |  |  | smallest width of a choice box or a number box on the Maintenance, Manual and Calibration tabs |
+| `gui.settings_tab.nav_width_px` | `230` | px |  |  | width of the section list on the left of the Settings tab |
+| `gui.settings_tab.value_width_px` | `170` | px |  |  | width of the value field of a row |
+| `gui.maintenance.jog_steps_deg` | `[0.5, 1, 5, 10]` | deg |  |  | joint steps offered by the jog buttons |
+| `gui.maintenance.jog_z_steps_mm` | `[1, 5, 10]` | mm |  |  | Z steps offered by the jog buttons |
+| `gui.maintenance.offset_steps_mm` | `[0.1, 0.5, 1]` | mm |  |  | steps offered by the X / Y buttons that nudge the gripper over a square when its offset is measured (Maintenance and Calibration tabs) |
+
 ## paths
 
 | Key | Value | Unit | Assumed | Firmware constant | Description |
@@ -263,6 +351,7 @@ written next to it in the file.
 | `paths.fen_file` | `current.fen` |  |  |  | current position, saved after every commit |
 | `paths.pgn_file` | `current.pgn` |  |  |  | current game as PGN |
 | `paths.pending_file` | `pending.json` |  |  |  | the engine move that is not committed yet |
+| `paths.zones_file` | `zones.json` |  |  |  | how many capture slots and which reserve slots the robot has filled (a piece physically sits in each), and the chain that is running: rewritten after every commit and before every chain, so a crash cannot make the planner drop a piece on an occupied slot |
 
 ## logging
 
@@ -278,6 +367,7 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `commander.acceleration_deg_s2`
 - `commander.done_timeout_ms`
 - `commander.grip_settle_ms`
+- `commander.jog_speed_deg_s`
 - `commander.move_speed_deg_s`
 - `commander.ping_interval_ms`
 - `commander.queue_full_timeout_ms`
@@ -285,8 +375,8 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `commander.reply_timeout_ms`
 - `commander.send_timeout_ms`
 - `commander.start_tolerance_deg`
-- `electrical.ads1115.data_rate_sps`
-- `electrical.ads1115.i2c_clock_hz`
+- `correction_map.learn_gain`
+- `correction_map.max_offset_mm`
 - `electrical.ads1115.i2c_timeout_ms`
 - `electrical.ads1115.no_answer_fault_ms`
 - `electrical.as5600.average_samples`
@@ -300,21 +390,17 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `electrical.servo.angle_min_deg`
 - `electrical.servo.ledc_channel`
 - `electrical.servo.pulse_at_0_deg_us`
-- `electrical.servo.pulse_at_180_deg_us`
-- `electrical.servo.pwm_resolution_bits`
 - `electrical.tb6600.joint1_dir_high_counts_up`
 - `electrical.tb6600.joint2_dir_high_counts_up`
-- `electrical.z_axis.duty_eased_percent`
-- `electrical.z_axis.duty_peak_percent`
-- `electrical.z_axis.duty_ramp_ms`
-- `electrical.z_axis.duty_start_percent`
+- `electrical.z_axis.accel_steps_s2`
 - `electrical.z_axis.ease_after_travel_percent`
+- `electrical.z_axis.eased_speed_steps_s`
 - `electrical.z_axis.full_travel_ms`
-- `electrical.z_axis.home_duty_percent`
+- `electrical.z_axis.home_speed_steps_s`
 - `electrical.z_axis.home_timeout_factor`
-- `electrical.z_axis.ledc_channel`
-- `electrical.z_axis.pwm_resolution_bits`
+- `electrical.z_axis.raise_dir_high`
 - `electrical.z_axis.reverse_settle_ms`
+- `electrical.z_axis.speed_steps_s`
 - `grasp.close_deg.B`
 - `grasp.close_deg.K`
 - `grasp.close_deg.N`
@@ -329,8 +415,10 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `layout.reserve_pieces`
 - `layout.reserve_slots.x_mm`
 - `layout.reserve_slots.y_mm`
+- `link.reply_timeout_ms`
 - `link.write_timeout_ms`
 - `motion.direction_change_delay_us`
+- `motion.home_joints_timeout_ms`
 - `motion.joint_limits.alpha_max_deg`
 - `motion.joint_limits.alpha_min_deg`
 - `motion.joint_limits.beta_max_deg`
@@ -341,3 +429,32 @@ Every key below exists in settings.yaml (a test enforces it) and is not yet conf
 - `serial.baud`
 - `serial.queue_depth`
 - `timeouts.heartbeat_timeout_ms`
+- `vision.calibration.corner_margin_squares`
+- `vision.calibration.intrinsics.max_rms_px`
+- `vision.calibration.intrinsics.min_pose_change_px`
+- `vision.calibration.intrinsics.min_poses`
+- `vision.calibration.intrinsics.pattern_columns`
+- `vision.calibration.intrinsics.pattern_rows`
+- `vision.calibration.intrinsics.square_mm`
+- `vision.camera.device_index`
+- `vision.camera.exposure`
+- `vision.camera.focus`
+- `vision.camera.fps_hz`
+- `vision.camera.frame_height_px`
+- `vision.camera.frame_width_px`
+- `vision.camera.lock_after_frames`
+- `vision.camera.lost_frame_timeout_ms`
+- `vision.camera.reopen_interval_ms`
+- `vision.camera.white_balance_temperature`
+- `vision.fallback.center_crop_percent`
+- `vision.fallback.occupied_min_difference`
+- `vision.fallback.warp_square_px`
+- `vision.fallback.white_min_brightness`
+- `vision.move_detector.max_mismatch_squares`
+- `vision.move_detector.min_trusted_squares`
+- `vision.move_detector.no_match_warn_ms`
+- `vision.move_detector.score_margin_squares`
+- `vision.move_detector.stable_frames`
+- `vision.yolo.min_confidence`
+- `vision.yolo.model_file`
+- `vision.yolo.trusted_confidence`

@@ -119,6 +119,7 @@ class GameUpdated(Notification):
     game_over: bool
     result: Optional[str]
     termination: Optional[str]
+    captured: Optional[str] = None  # python-chess symbol of the captured piece ("p" black pawn), None = no capture
 
 
 # --------------------------------------------------------------------------- #
@@ -182,6 +183,16 @@ def _outcome_of(board: chess.Board) -> Optional[GameOutcome]:
     if board.halfmove_clock >= 100:
         return GameOutcome(result="1/2-1/2", termination="fifty_moves", winner=None)
     return None
+
+
+def take_back_plies(history: Sequence[MoveRecord], human_color: Optional[chess.Color]) -> int:
+    """How many moves a take back undoes while the human is to move: the engine's last answer and the human's move before it
+    (2), or nothing (0) when there is no human move to play again (no game yet, or only the engine's opening move)."""
+    if human_color is None or len(history) < 2:
+        return 0
+    if history[-1].color != human_color and history[-2].color == human_color:
+        return 2
+    return 0
 
 
 def _build_pgn(initial_fen: str, history: Sequence[MoveRecord], outcome: Optional[GameOutcome]) -> str:
@@ -368,6 +379,12 @@ class GameState:
             return self._board.copy(stack=True)
 
     @property
+    def initial_fen(self) -> str:
+        """The position the move history starts from."""
+        with self._lock:
+            return self._initial_fen
+
+    @property
     def turn(self) -> chess.Color:
         with self._lock:
             return self._board.turn
@@ -498,11 +515,46 @@ class GameState:
                 game_over=outcome is not None,
                 result=outcome.result if outcome else None,
                 termination=outcome.termination if outcome else None,
+                captured=chess.Piece(record.captured, not record.color).symbol() if record.captured is not None else None,
             )
         logger.info("committed %s (%s) by %s", record.san, record.uci, src.value)
         if self._bus is not None:
             self._bus.publish(event)
         return record
+
+    def take_back(self, plies: int) -> tuple[MoveRecord, ...]:
+        """Undo the last ``plies`` committed moves (the demo's "take back"), save the files and emit ``GameUpdated``.
+
+        The second, and only other, change of the position besides ``commit_move``. Only the demo session calls it: on the real
+        robot the pieces on the board would no longer match. The position is rebuilt from the initial FEN and the remaining
+        history, so it also works for a game reloaded from disk. Refused while an engine move is pending. Returns the undone moves.
+        """
+        with self._lock:
+            if not 1 <= plies <= len(self._history):
+                raise GameStateError(f"cannot take back {plies} move(s) of {len(self._history)}")
+            if self._pending is not None:
+                raise PendingMoveError("a move cannot be taken back while an engine move is pending")
+            kept, undone = self._history[:-plies], tuple(self._history[-plies:])
+            new_board = chess.Board(self._initial_fen)
+            for record in kept:
+                new_board.push(chess.Move.from_uci(record.uci))
+            self._save_position(new_board, kept, self._initial_fen)
+            self._board = new_board
+            self._history = list(kept)
+            outcome = _outcome_of(self._board)
+            event = GameUpdated(
+                fen=self._board.fen(),
+                move_uci=None,  # nothing was played: the position went back
+                san=None,
+                source=None,
+                game_over=outcome is not None,
+                result=outcome.result if outcome else None,
+                termination=outcome.termination if outcome else None,
+            )
+        logger.info("took back %s", " ".join(record.san for record in undone))
+        if self._bus is not None:
+            self._bus.publish(event)
+        return undone
 
     # ------------------------------------------------------------------ #
     # Internals

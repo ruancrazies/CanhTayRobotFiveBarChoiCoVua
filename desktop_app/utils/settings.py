@@ -37,13 +37,25 @@ DEFAULT_SETTINGS_PATH = REPO_ROOT / "config" / "settings.yaml"
 DEFAULT_LOCAL_PATH = REPO_ROOT / "config" / "local.yaml"  # optional, never tracked by git
 STOCKFISH_PATH_ENV = "STOCKFISH_PATH"
 
+
+def resolve_engine_path(path: str) -> str:
+    """The file the engine is started from, for an ``engine.path`` value from any of its three sources.
+
+    * a bare name (``stockfish``) stays as it is: the operating system looks it up on PATH;
+    * an absolute or rooted path stays as it is;
+    * a relative path with a folder in it (``stockfish/stockfish.exe``) is read from the repository root, not from the folder the
+      program was started in, so an engine shipped inside the project folder is found wherever that folder is copied to.
+    """
+    candidate = Path(path)
+    if candidate.anchor or len(candidate.parts) <= 1:
+        return path
+    return str(REPO_ROOT / candidate)
+
 # Facts about the ESP32 and the ADS1115 (chip limits, not settings).
 _ESP32_INPUT_ONLY_GPIOS = frozenset(range(34, 40))
 _ESP32_MAX_GPIO = 39
 _ESP32_LEDC_CHANNELS = 16
 _ESP32_LEDC_MAX_RESOLUTION_BITS = 20
-_ESP32_LEDC_CHANNELS_PER_TIMER = 2  # Arduino-ESP32 2.x: channel c uses timer (c // 2) % 4
-_ESP32_LEDC_TIMERS = 4
 _ADS1115_ADDRESSES = frozenset({0x48, 0x49, 0x4A, 0x4B})
 _ADS1115_CHANNELS = frozenset({0, 1, 2, 3})
 _ADS1115_PGA_FULL_SCALES_V = frozenset({6.144, 4.096, 2.048, 1.024, 0.512, 0.256})  # the six PGA settings of the chip
@@ -53,10 +65,12 @@ _PERCENT_MAX = 100
 _UINT8_MAX = 255  # the firmware stores these in uint8_t / uint16_t / uint32_t constants
 _UINT16_MAX = 65535
 _UINT32_MAX = 4294967295
+_Z_MAX_STEPS_S = 8000  # MAX_SPS of firmware/src/main.cpp: the fastest any stepper (Z included) is pulsed
 _MAX_SINGULARITY_MARGIN_DEG = 90.0  # the margin mu lives in [0, 90)
 _RESERVE_PIECE_SYMBOLS = frozenset({"Q", "R", "B", "N"})  # the only pieces a pawn can promote to
 _US_PER_S = 1000000.0  # unit conversion: microseconds in a second (the PWM period of the servo)
 _SERVO_SPAN_DEG = 180.0  # the servo pulses map 0 to 180 degrees (the keys pulse_at_0_deg_us / pulse_at_180_deg_us)
+_DEGREES_PER_TURN = 360.0  # one turn of an AS5600: the span of theta = k * r * 360 + b
 _MS_PER_S = 1000.0  # unit conversion: settings.yaml holds milliseconds, the PC code works in seconds
 _ENGINE_MODE_KEYS = ("beginner", "amateur", "player", "master", "grandmaster")
 _UCI_OPTIONS_PATHS = ("engine.default_options",)  # plus every ``engine.modes.<mode>.options``
@@ -89,6 +103,12 @@ def _optional_positive(section: str, **values: Any) -> None:
     for name, value in values.items():
         if value is not None and not value > 0:
             raise ConfigError(f"{section}.{name} must be > 0 or null, got {value}")
+
+
+def _within_unit(section: str, name: str, value: float) -> None:
+    """A ratio of settings.yaml: 0 to 1."""
+    if not 0 <= value <= 1:
+        raise ConfigError(f"{section}.{name} must be within 0..1, got {value}")
 
 
 def _within(section: str, name: str, value: Any, low: int, high: int) -> None:
@@ -197,9 +217,11 @@ class JointPins:
 
 @dataclass(frozen=True)
 class ZMotorPins:
-    pwm: int
-    in1_raise: int
-    in2_lower: int
+    """A4988 driving the Z stepper (Nema17)."""
+
+    en: int
+    step: int
+    dir: int
 
 
 @dataclass(frozen=True)
@@ -215,7 +237,8 @@ class PinsConfig:
     joint1: JointPins
     joint2: JointPins
     z_motor: ZMotorPins
-    i2c: I2cPins
+    i2c: I2cPins  # AS5600 #1 (alpha)
+    i2c2: I2cPins  # AS5600 #2 (beta)
     servo_pwm: int
     limit_top: int
     limit_bottom: int
@@ -229,11 +252,13 @@ class PinsConfig:
             "joint2.ena": self.joint2.ena,
             "joint2.dir": self.joint2.dir,
             "joint2.pul": self.joint2.pul,
-            "z_motor.pwm": self.z_motor.pwm,
-            "z_motor.in1_raise": self.z_motor.in1_raise,
-            "z_motor.in2_lower": self.z_motor.in2_lower,
+            "z_motor.en": self.z_motor.en,
+            "z_motor.step": self.z_motor.step,
+            "z_motor.dir": self.z_motor.dir,
             "i2c.sda": self.i2c.sda,
             "i2c.scl": self.i2c.scl,
+            "i2c2.sda": self.i2c2.sda,
+            "i2c2.scl": self.i2c2.scl,
             "servo_pwm": self.servo_pwm,
             "limit_top": self.limit_top,
             "limit_bottom": self.limit_bottom,
@@ -401,34 +426,38 @@ class As5600Config:
 
 @dataclass(frozen=True)
 class ZAxisConfig:
+    """The Z axis: a Nema17 stepper on an A4988 (MS1..MS3 at 3V3 = 1/16 step), driven by the firmware as stepper 3 (``ST 3``).
+
+    The PC chooses speeds and acceleration and waits for the TOP / BOTTOM switch; the firmware only makes the pulses and stops Z
+    by itself on the switch it runs into."""
+
     driver: str
-    pwm_frequency_hz: int
+    full_steps_per_rev: int
+    microstepping: int
+    raise_dir_high: bool
+    speed_steps_s: int
+    eased_speed_steps_s: int
+    home_speed_steps_s: int
+    accel_steps_s2: int
     timeout_factor: float
     full_travel_ms: Optional[int]
-    pwm_resolution_bits: int
-    ledc_channel: int
-    duty_start_percent: int
-    duty_peak_percent: int
-    duty_ramp_ms: int
-    duty_eased_percent: int
     ease_after_travel_percent: int
     reverse_settle_ms: int
-    home_duty_percent: int
     home_timeout_factor: float
-    motor_pins_boot_level: str
 
     def __post_init__(self) -> None:
-        _positive("electrical.z_axis", pwm_frequency_hz=self.pwm_frequency_hz)
-        for name in ("duty_start_percent", "duty_peak_percent", "duty_eased_percent"):
-            _within("electrical.z_axis", name, getattr(self, name), 1, _PERCENT_MAX)
-        if self.duty_start_percent > self.duty_peak_percent:
-            raise ConfigError("electrical.z_axis: duty_start_percent must not exceed duty_peak_percent (the duty ramps UP)")
-        _within("electrical.z_axis", "duty_ramp_ms", self.duty_ramp_ms, 0, _UINT16_MAX)
+        if self.driver != "A4988":
+            raise ConfigError(f"electrical.z_axis.driver must be 'A4988' (the Z motor is a stepper), got {self.driver!r}")
+        _positive("electrical.z_axis", full_steps_per_rev=self.full_steps_per_rev, microstepping=self.microstepping)
+        if self.microstepping not in (1, 2, 4, 8, 16):
+            raise ConfigError(f"electrical.z_axis.microstepping must be 1, 2, 4, 8 or 16 (A4988), got {self.microstepping}")
+        for name in ("speed_steps_s", "eased_speed_steps_s", "home_speed_steps_s"):
+            _within("electrical.z_axis", name, getattr(self, name), 1, _Z_MAX_STEPS_S)
+        if self.eased_speed_steps_s > self.speed_steps_s:
+            raise ConfigError("electrical.z_axis: eased_speed_steps_s must not exceed speed_steps_s (easing slows Z down)")
+        _within("electrical.z_axis", "accel_steps_s2", self.accel_steps_s2, 100, _UINT32_MAX)
         _within("electrical.z_axis", "ease_after_travel_percent", self.ease_after_travel_percent, 1, _PERCENT_MAX)
         _within("electrical.z_axis", "reverse_settle_ms", self.reverse_settle_ms, 0, _UINT16_MAX)
-        _within("electrical.z_axis", "home_duty_percent", self.home_duty_percent, 1, _PERCENT_MAX)
-        if self.home_duty_percent > self.duty_peak_percent:
-            raise ConfigError("electrical.z_axis: home_duty_percent must not exceed duty_peak_percent (homing is the slow move)")
         if self.home_timeout_factor < 1.0:
             raise ConfigError(f"electrical.z_axis.home_timeout_factor must be >= 1, got {self.home_timeout_factor}")
         _optional_positive("electrical.z_axis", full_travel_ms=self.full_travel_ms)
@@ -438,13 +467,11 @@ class ZAxisConfig:
             raise ConfigError(
                 f"electrical.z_axis.timeout_factor must be >= 1 (the full travel must fit), got {self.timeout_factor}"
             )
-        _within("electrical.z_axis", "pwm_resolution_bits", self.pwm_resolution_bits, 1, _ESP32_LEDC_MAX_RESOLUTION_BITS)
-        _within("electrical.z_axis", "ledc_channel", self.ledc_channel, 0, _ESP32_LEDC_CHANNELS - 1)
-        if self.motor_pins_boot_level != "LOW":
-            raise ConfigError(
-                "electrical.z_axis.motor_pins_boot_level must be 'LOW' (Z must be off before a command arrives, "
-                f"SPEC 10.2), got {self.motor_pins_boot_level!r}"
-            )
+
+    @property
+    def steps_per_rev(self) -> int:
+        """Z steps per motor turn (200 x 16 = 3200)."""
+        return self.full_steps_per_rev * self.microstepping
 
 
 @dataclass(frozen=True)
@@ -481,10 +508,6 @@ class ServoConfig:
         _within("electrical.servo", "ledc_channel", self.ledc_channel, 0, _ESP32_LEDC_CHANNELS - 1)
 
 
-def _ledc_timer(channel: int) -> int:
-    return (channel // _ESP32_LEDC_CHANNELS_PER_TIMER) % _ESP32_LEDC_TIMERS
-
-
 @dataclass(frozen=True)
 class ElectricalConfig:
     tb6600: Tb6600Config
@@ -499,12 +522,6 @@ class ElectricalConfig:
             raise ConfigError(
                 f"electrical.as5600.vdd_min_v ({self.as5600.vdd_min_v}) must be below electrical.ads1115.pga_full_scale_v "
                 f"({self.ads1115.pga_full_scale_v}): the ADS1115 must be able to read Vdd"
-            )
-        z, servo = self.z_axis.ledc_channel, self.servo.ledc_channel
-        if z == servo or _ledc_timer(z) == _ledc_timer(servo):
-            raise ConfigError(
-                f"electrical: the Z motor (LEDC channel {z}) and the servo (channel {servo}) must use different "
-                "LEDC channels AND timers (SPEC 10.2)"
             )
 
 
@@ -572,10 +589,12 @@ class MotionConfig:
     max_accel_deg_s2: Optional[float]
     direction_change_delay_us: Optional[int]
     step_loss_threshold_deg: float
+    home_joints_timeout_ms: float
     trajectory_step_mm: float
     singularity_margin_deg: float
     joint_limits: JointLimitsConfig
     bench_move_without_homing: bool
+    jog_max_step_deg: Optional[float]  # the largest step of one JOG (SPEC 5.1); None = every JOG is refused
 
     def __post_init__(self) -> None:
         _optional_positive(
@@ -583,10 +602,16 @@ class MotionConfig:
             max_speed_deg_s=self.max_speed_deg_s,
             max_accel_deg_s2=self.max_accel_deg_s2,
             direction_change_delay_us=self.direction_change_delay_us,
+            jog_max_step_deg=self.jog_max_step_deg,
         )
         if self.direction_change_delay_us is not None:
             _within("motion", "direction_change_delay_us", self.direction_change_delay_us, 1, _UINT16_MAX)
-        _positive("motion", step_loss_threshold_deg=self.step_loss_threshold_deg, trajectory_step_mm=self.trajectory_step_mm)
+        _positive(
+            "motion",
+            step_loss_threshold_deg=self.step_loss_threshold_deg,
+            home_joints_timeout_ms=self.home_joints_timeout_ms,
+            trajectory_step_mm=self.trajectory_step_mm,
+        )
         if not 0.0 <= self.singularity_margin_deg < _MAX_SINGULARITY_MARGIN_DEG:
             raise ConfigError(f"motion.singularity_margin_deg must be in [0, 90), got {self.singularity_margin_deg}")
 
@@ -608,6 +633,7 @@ class FirmwareConfig:
 @dataclass(frozen=True)
 class CommanderConfig:
     move_speed_deg_s: Optional[float]
+    jog_speed_deg_s: Optional[float]
     acceleration_deg_s2: Optional[float]
     ping_interval_ms: Optional[float]
     grip_settle_ms: Optional[float]
@@ -623,6 +649,7 @@ class CommanderConfig:
         _optional_positive(
             "commander",
             move_speed_deg_s=self.move_speed_deg_s,
+            jog_speed_deg_s=self.jog_speed_deg_s,
             acceleration_deg_s2=self.acceleration_deg_s2,
             ping_interval_ms=self.ping_interval_ms,
             start_tolerance_deg=self.start_tolerance_deg,
@@ -656,13 +683,20 @@ class CommanderConfig:
 class LinkConfig:
     max_in_flight: int
     read_poll_ms: float
+    reply_timeout_ms: float
     write_timeout_ms: Optional[float]
     reconnect_interval_ms: Optional[float]
     reconnect_max_attempts: Optional[int]
     raw_preview_bytes: int
 
     def __post_init__(self) -> None:
-        _positive("link", max_in_flight=self.max_in_flight, read_poll_ms=self.read_poll_ms, raw_preview_bytes=self.raw_preview_bytes)
+        _positive(
+            "link",
+            max_in_flight=self.max_in_flight,
+            read_poll_ms=self.read_poll_ms,
+            reply_timeout_ms=self.reply_timeout_ms,
+            raw_preview_bytes=self.raw_preview_bytes,
+        )
         _optional_positive("link", write_timeout_ms=self.write_timeout_ms, reconnect_interval_ms=self.reconnect_interval_ms)
         if self.reconnect_max_attempts is not None:
             if self.reconnect_max_attempts < 1:
@@ -814,17 +848,32 @@ class LayoutConfig:
 
 
 @dataclass(frozen=True)
+class CorrectionMapConfig:
+    file: str
+    max_offset_mm: float
+    learn_gain: float
+
+    def __post_init__(self) -> None:
+        if not self.file.strip():
+            raise ConfigError("correction_map.file must be a non-empty string")
+        _positive("correction_map", max_offset_mm=self.max_offset_mm, learn_gain=self.learn_gain)
+        if self.learn_gain > 1:
+            raise ConfigError(f"correction_map.learn_gain must be within (0, 1], got {self.learn_gain}")
+
+
+@dataclass(frozen=True)
 class PathsConfig:
     games_dir: str
     fen_file: str
     pgn_file: str
     pending_file: str
+    zones_file: str
 
     def __post_init__(self) -> None:
-        for name in ("games_dir", "fen_file", "pgn_file", "pending_file"):
+        for name in ("games_dir", "fen_file", "pgn_file", "pending_file", "zones_file"):
             if not getattr(self, name).strip():
                 raise ConfigError(f"paths.{name} must be a non-empty string")
-        for name in ("fen_file", "pgn_file", "pending_file"):
+        for name in ("fen_file", "pgn_file", "pending_file", "zones_file"):
             if any(sep in getattr(self, name) for sep in ("/", "\\")):
                 raise ConfigError(f"paths.{name} is a file name inside games_dir, not a path")
 
@@ -838,6 +887,302 @@ class LoggingConfig:
         _positive("logging", max_bytes=self.max_bytes)
         if self.backup_count < 0:
             raise ConfigError("logging.backup_count must be >= 0")
+
+
+# --------------------------------------------------------------------------- #
+# Vision (phase 6)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    device_index: Optional[int]
+    frame_width_px: int
+    frame_height_px: int
+    fps_hz: float
+    lost_frame_timeout_ms: float
+    reopen_interval_ms: float
+    read_poll_ms: float
+    lock_auto_adjust: bool
+    lock_after_frames: int
+    exposure: Optional[float]  # backend units; None = keep what the automatic exposure settled on
+    white_balance_temperature: Optional[float]  # backend units (usually kelvin); None = keep the settled value
+    focus: Optional[float]  # backend units; None = keep what the autofocus settled on
+
+    def __post_init__(self) -> None:
+        if self.device_index is not None and self.device_index < 0:
+            raise ConfigError("vision.camera.device_index must be >= 0 or null")
+        if self.lock_after_frames < 0:
+            raise ConfigError("vision.camera.lock_after_frames must be >= 0")
+        if self.white_balance_temperature is not None and self.white_balance_temperature <= 0:
+            raise ConfigError("vision.camera.white_balance_temperature must be > 0 or null")
+        if self.focus is not None and self.focus < 0:
+            raise ConfigError("vision.camera.focus must be >= 0 or null")
+        _positive(
+            "vision.camera",
+            frame_width_px=self.frame_width_px,
+            frame_height_px=self.frame_height_px,
+            fps_hz=self.fps_hz,
+            lost_frame_timeout_ms=self.lost_frame_timeout_ms,
+            reopen_interval_ms=self.reopen_interval_ms,
+            read_poll_ms=self.read_poll_ms,
+        )
+
+
+@dataclass(frozen=True)
+class IntrinsicsConfig:
+    pattern_columns: int
+    pattern_rows: int
+    square_mm: float
+    min_poses: int
+    min_pose_change_px: float
+    max_rms_px: float
+
+    def __post_init__(self) -> None:
+        if self.pattern_columns < 2 or self.pattern_rows < 2 or self.pattern_columns == self.pattern_rows:
+            raise ConfigError(
+                "vision.calibration.intrinsics.pattern_columns and pattern_rows must both be >= 2 and different "
+                "(a square pattern has no single orientation)"
+            )
+        if self.min_poses < 1:
+            raise ConfigError("vision.calibration.intrinsics.min_poses must be >= 1")
+        _positive("vision.calibration.intrinsics", square_mm=self.square_mm, max_rms_px=self.max_rms_px)
+        if self.min_pose_change_px < 0:
+            raise ConfigError("vision.calibration.intrinsics.min_pose_change_px must be >= 0")
+
+
+@dataclass(frozen=True)
+class CalibrationConfig:
+    dir: str
+    file: str
+    empty_file: str
+    corner_margin_squares: float
+    intrinsics: IntrinsicsConfig
+
+    def __post_init__(self) -> None:
+        if not self.dir.strip() or not self.file.strip() or not self.empty_file.strip():
+            raise ConfigError("vision.calibration.dir, file and empty_file must be non-empty strings")
+        for name in ("file", "empty_file"):
+            if any(sep in getattr(self, name) for sep in ("/", "\\")):
+                raise ConfigError(f"vision.calibration.{name} is a file name inside dir, not a path")
+        if self.file == self.empty_file:
+            raise ConfigError("vision.calibration.file and empty_file must be different files")
+        if self.corner_margin_squares < 0:
+            raise ConfigError("vision.calibration.corner_margin_squares must be >= 0")
+
+
+@dataclass(frozen=True)
+class YoloConfig:
+    model_file: Optional[str]
+    classes_file: str
+    min_confidence: float
+    trusted_confidence: float
+
+    def __post_init__(self) -> None:
+        if self.model_file is not None and not self.model_file.strip():
+            raise ConfigError("vision.yolo.model_file must be a non-empty string or null")
+        if not self.classes_file.strip():
+            raise ConfigError("vision.yolo.classes_file must be a non-empty string")
+        for name in ("min_confidence", "trusted_confidence"):
+            _within_unit("vision.yolo", name, getattr(self, name))
+        if self.trusted_confidence < self.min_confidence:
+            raise ConfigError("vision.yolo.trusted_confidence must not be below min_confidence")
+
+
+@dataclass(frozen=True)
+class FallbackConfig:
+    warp_square_px: int
+    center_crop_percent: float
+    occupied_min_difference: float
+    white_min_brightness: float
+
+    def __post_init__(self) -> None:
+        _positive("vision.fallback", warp_square_px=self.warp_square_px)
+        if not 0 < self.center_crop_percent <= 100:
+            raise ConfigError(f"vision.fallback.center_crop_percent must be in (0, 100], got {self.center_crop_percent}")
+        _within_unit("vision.fallback", "occupied_min_difference", self.occupied_min_difference)
+        _within_unit("vision.fallback", "white_min_brightness", self.white_min_brightness)
+
+
+@dataclass(frozen=True)
+class MoveDetectorConfig:
+    max_mismatch_squares: int
+    min_trusted_squares: int
+    score_margin_squares: int
+    stable_frames: int
+    no_match_warn_ms: float
+
+    def __post_init__(self) -> None:
+        if self.max_mismatch_squares < 0:
+            raise ConfigError("vision.move_detector.max_mismatch_squares must be >= 0")
+        if self.score_margin_squares < 1:
+            raise ConfigError("vision.move_detector.score_margin_squares must be >= 1 (two hypotheses may not tie)")
+        _positive("vision.move_detector", min_trusted_squares=self.min_trusted_squares, stable_frames=self.stable_frames,
+                  no_match_warn_ms=self.no_match_warn_ms)
+
+
+@dataclass(frozen=True)
+class VisionConfig:
+    camera: CameraConfig
+    calibration: CalibrationConfig
+    yolo: YoloConfig
+    fallback: FallbackConfig
+    move_detector: MoveDetectorConfig
+
+
+# --------------------------------------------------------------------------- #
+# Desktop GUI (phase 7)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class GuiWindowConfig:
+    min_width_px: int
+    min_height_px: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.window", min_width_px=self.min_width_px, min_height_px=self.min_height_px)
+
+
+@dataclass(frozen=True)
+class GuiFontConfig:
+    base_px: int
+    title_px: int
+    coordinate_px: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.font", base_px=self.base_px, title_px=self.title_px, coordinate_px=self.coordinate_px)
+
+
+@dataclass(frozen=True)
+class GuiBoardConfig:
+    min_square_px: int
+    margin_px: int
+    highlight_pen_px: int
+    piece_scale: float
+
+    def __post_init__(self) -> None:
+        _positive("gui.board", min_square_px=self.min_square_px, margin_px=self.margin_px, highlight_pen_px=self.highlight_pen_px)
+        if not 0 < self.piece_scale <= 1:
+            raise ConfigError(f"gui.board.piece_scale must be in (0, 1], got {self.piece_scale}")
+
+
+@dataclass(frozen=True)
+class GuiCameraViewConfig:
+    min_width_px: int
+    refresh_ms: float
+    overlay_pen_px: int
+    corner_marker_px: int
+
+    def __post_init__(self) -> None:
+        _positive(
+            "gui.camera_view",
+            min_width_px=self.min_width_px,
+            refresh_ms=self.refresh_ms,
+            overlay_pen_px=self.overlay_pen_px,
+            corner_marker_px=self.corner_marker_px,
+        )
+
+
+@dataclass(frozen=True)
+class GuiPanelConfig:
+    width_px: int
+    estop_height_px: int
+    move_list_min_px: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.panel", width_px=self.width_px, estop_height_px=self.estop_height_px, move_list_min_px=self.move_list_min_px)
+
+
+@dataclass(frozen=True)
+class GuiStatusConfig:
+    message_ms: float
+
+    def __post_init__(self) -> None:
+        _positive("gui.status", message_ms=self.message_ms)
+
+
+@dataclass(frozen=True)
+class GuiLogConfig:
+    max_lines: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.log", max_lines=self.max_lines)
+
+
+@dataclass(frozen=True)
+class GuiMaintenanceConfig:
+    jog_steps_deg: tuple[float, ...]
+    jog_z_steps_mm: tuple[float, ...]
+    offset_steps_mm: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("jog_steps_deg", "jog_z_steps_mm", "offset_steps_mm"):
+            values = getattr(self, name)
+            if not values or any(v <= 0 for v in values):
+                raise ConfigError(f"gui.maintenance.{name} needs at least one step and every step must be > 0")
+
+
+@dataclass(frozen=True)
+class GuiDemoConfig:
+    step_ms: float
+
+    def __post_init__(self) -> None:
+        if self.step_ms < 0:
+            raise ConfigError(f"gui.demo.step_ms must be >= 0, got {self.step_ms}")
+
+
+@dataclass(frozen=True)
+class GuiAnnounceConfig:
+    """The banners drawn over the virtual board: check, and the end of the game (with confetti for a win)."""
+
+    check_ms: float
+    fade_ms: float
+    title_px: int
+    confetti_count: int
+    confetti_ms: float
+    frame_ms: float
+
+    def __post_init__(self) -> None:
+        _positive(
+            "gui.announce", check_ms=self.check_ms, fade_ms=self.fade_ms, title_px=self.title_px,
+            confetti_ms=self.confetti_ms, frame_ms=self.frame_ms,
+        )
+        if self.confetti_count < 0:
+            raise ConfigError(f"gui.announce.confetti_count must be >= 0, got {self.confetti_count}")
+
+
+@dataclass(frozen=True)
+class GuiToolsConfig:
+    field_width_px: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.tools", field_width_px=self.field_width_px)
+
+
+@dataclass(frozen=True)
+class GuiSettingsTabConfig:
+    nav_width_px: int
+    value_width_px: int
+
+    def __post_init__(self) -> None:
+        _positive("gui.settings_tab", nav_width_px=self.nav_width_px, value_width_px=self.value_width_px)
+
+
+@dataclass(frozen=True)
+class GuiConfig:
+    window: GuiWindowConfig
+    font: GuiFontConfig
+    board: GuiBoardConfig
+    camera_view: GuiCameraViewConfig
+    panel: GuiPanelConfig
+    status: GuiStatusConfig
+    log: GuiLogConfig
+    demo: GuiDemoConfig
+    announce: GuiAnnounceConfig
+    tools: GuiToolsConfig
+    settings_tab: GuiSettingsTabConfig
+    maintenance: GuiMaintenanceConfig
 
 
 # --------------------------------------------------------------------------- #
@@ -864,6 +1209,9 @@ class Settings:
     engine: EngineSettings
     grasp: GraspConfig
     layout: LayoutConfig
+    correction_map: CorrectionMapConfig
+    vision: VisionConfig
+    gui: GuiConfig
     paths: PathsConfig
     logging: LoggingConfig
     # Where engine.path came from. Not a key of the file.
@@ -887,12 +1235,53 @@ class Settings:
             raise ConfigError(
                 f"link.max_in_flight ({self.link.max_in_flight}) must not exceed serial.queue_depth ({self.serial.queue_depth})"
             )
+        self._check_sensor_window_covers_joint_limits()
+        for name in ("move_speed_deg_s", "jog_speed_deg_s"):
+            speed, ceiling = getattr(self.commander, name), self.motion.max_speed_deg_s
+            if speed is not None and ceiling is not None and speed > ceiling:
+                raise ConfigError(f"commander.{name} ({speed:g}) must not exceed motion.max_speed_deg_s ({ceiling:g}): the firmware would refuse the MOVE")
+        jog_cap = self.motion.jog_max_step_deg
+        if jog_cap is not None and any(step > jog_cap for step in self.gui.maintenance.jog_steps_deg):
+            raise ConfigError(
+                f"every gui.maintenance.jog_steps_deg must fit under motion.jog_max_step_deg ({jog_cap:g}): the firmware would refuse the JOG"
+            )
+        if self.correction_map.max_offset_mm >= self.geometry.square_size_mm / 2:
+            raise ConfigError(
+                f"correction_map.max_offset_mm ({self.correction_map.max_offset_mm:g}) must stay below half a square "
+                f"({self.geometry.square_size_mm / 2:g} mm)"
+            )
         ping = self.commander.ping_interval_ms
         if ping is not None and not ping < self.timeouts.heartbeat_timeout_ms:
             raise ConfigError(
                 f"commander.ping_interval_ms ({ping:g}) must stay below timeouts.heartbeat_timeout_ms "
                 f"({self.timeouts.heartbeat_timeout_ms})"
             )
+
+    def _check_sensor_window_covers_joint_limits(self) -> None:
+        """theta = k * r * 360 + b only covers one turn: every joint angle the limits allow must be inside it.
+
+        A joint whose real angle is outside the window reads one turn off (beta = -19 deg with b = 0 reads ~341 deg), and HOME
+        would then set the step origin one turn off. r is only valid between r_fault_low and r_fault_high, so that is the
+        window; the sensor system error is added to the limits as a margin.
+        """
+        limits = self.motion.joint_limits
+        if not limits.configured:
+            return
+        enc = self.electrical.as5600
+        joints = (
+            ("alpha", enc.joint1_alpha_k, enc.joint1_alpha_b_deg, limits.alpha_min_deg, limits.alpha_max_deg),
+            ("beta", enc.joint2_beta_k, enc.joint2_beta_b_deg, limits.beta_min_deg, limits.beta_max_deg),
+        )
+        for name, k, b, low, high in joints:
+            ends = (k * enc.r_fault_low * _DEGREES_PER_TURN + b, k * enc.r_fault_high * _DEGREES_PER_TURN + b)
+            window_low, window_high = min(ends), max(ends)
+            need_low, need_high = low - enc.system_error_deg, high + enc.system_error_deg  # type: ignore[operator]
+            if need_low < window_low or need_high > window_high:
+                raise ConfigError(
+                    f"electrical.as5600: the sensor window of joint {name} ({window_low:g} .. {window_high:g} deg, from "
+                    f"k={k:g}, b={b:g} and r in {enc.r_fault_low:g} .. {enc.r_fault_high:g}) does not cover its joint limits "
+                    f"{low:g} .. {high:g} deg plus system_error_deg ({enc.system_error_deg:g}); change b (or k) so that it does"
+                )
 
     def is_assumed(self, dotted: str) -> bool:
         """True when ``dotted`` itself, or the section it is in, is listed in ``assumed``."""
@@ -905,6 +1294,18 @@ class Settings:
     def resolve_path(self, relative: str) -> Path:
         """``relative`` from settings, made absolute against the repository root."""
         return REPO_ROOT / relative
+
+    @property
+    def calibration_path(self) -> Path:
+        return self.resolve_path(self.vision.calibration.dir) / self.vision.calibration.file
+
+    @property
+    def empty_image_path(self) -> Path:
+        return self.resolve_path(self.vision.calibration.dir) / self.vision.calibration.empty_file
+
+    @property
+    def correction_map_path(self) -> Path:
+        return self.resolve_path(self.correction_map.file)
 
     @property
     def games_dir(self) -> Path:
@@ -1011,6 +1412,12 @@ def load_raw(path: str | Path | None = None) -> dict[str, Any]:
     return raw
 
 
+# The only keys config/local.yaml may override: the per-machine values (SPEC 2, rule 7). Everything else (joint limits, speeds,
+# grasp angles, Z timing, ...) is committed in settings.yaml, and the firmware headers are generated from that committed file alone:
+# an overlay on one of them would make the PC and the firmware disagree about a safety limit without any error.
+LOCAL_OVERLAY_KEYS: frozenset[str] = frozenset({"engine.path", "serial.port"})
+
+
 def _is_opaque(dotted: str) -> bool:
     """UCI option sets are replaced as a whole by an overlay, never merged key by key."""
     return dotted in _UCI_OPTIONS_PATHS or (dotted.startswith("engine.modes.") and dotted.endswith(".options"))
@@ -1031,6 +1438,12 @@ def _merge(base: Mapping[str, Any], overlay: Any, path: str) -> dict[str, Any]:
         if isinstance(base[key], MappingABC) and not _is_opaque(dotted):
             merged[key] = _merge(base[key], value, dotted)
         else:
+            if dotted not in LOCAL_OVERLAY_KEYS:
+                allowed = ", ".join(sorted(LOCAL_OVERLAY_KEYS))
+                raise ConfigError(
+                    f"{dotted}: the local overlay may only override the per-machine keys ({allowed}); "
+                    "every other value is set in config/settings.yaml, which the firmware headers are generated from"
+                )
             merged[key] = value
     return merged
 
