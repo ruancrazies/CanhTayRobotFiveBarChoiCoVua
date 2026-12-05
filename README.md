@@ -1,21 +1,4 @@
-# Robot cờ vua five-bar: bản tổng hợp cuối cùng
-
-Thư mục này là **một phần mềm duy nhất**, tổng hợp từ các nguồn:
-
-| Nguồn | Lấy gì |
-| --- | --- |
-| `chessrobot` (file zip) | Toàn bộ cách chơi: camera + YOLO nhận nước đi của người, Stockfish, máy trạng thái (FSM), Move Planner (khay quân bị ăn, ô dự trữ phong cấp), kiểm tra lại bàn cờ bằng camera sau mỗi nước (VERIFY), phục hồi lỗi, chơi tiếp ván dở, `config/settings.yaml`, hiệu chỉnh camera, tab Cấu hình |
-| `chessrobot_src/fivebar_app` | Điều khiển thủ công (đi tới điểm / ô cờ, nhích X-Y, theo góc khớp, hình cánh tay chuyển động), tab Kích thước cánh tay + chân ESP32, giám sát ESP32, chạy động cơ bước thật |
-| `chessrobot_src/thuphancung` | Firmware ESP32 (thư mục `firmware/` ở đây) và toàn bộ chức năng thử từng bộ phận của `hw_tester_gui.py` |
-
-Điểm mới so với các bản cũ:
-
-- **Một firmware cho mọi việc**: firmware test `thuphancung` (đã chạy được trên mạch). Ván cờ, điều khiển tay, kiểm tra phần cứng đều dùng chung một cổng COM.
-- **Ván cờ chạy cánh tay thật** đúng chuỗi gắp thả của chessrobot (bắt quân ra khay, nhập thành, en passant, phong cấp lấy quân dự trữ), trên 2 động cơ bước + trục Z (động cơ bước Nema17 + A4988, tới công tắc TRÊN/DƯỚI) + servo kẹp.
-- **Điều khiển thủ công có trục Z và tay kẹp thật** (Nâng Z / Hạ Z / Dừng Z, Mở / Đóng kẹp theo góc từng loại quân, gửi góc servo bất kỳ).
-- **Tab Kiểm tra phần cứng**: mọi nút của `hw_tester_gui.py` + **kiểm tra tự động toàn bộ mạch** (bảng ĐẠT / CẦN XEM / LỖI).
-- **Tab Kiểm tra camera & YOLO**: xem camera, nạp model bất kỳ, nhận diện thử, vẽ khung, chia quân theo ô.
-- **Tab Cấu hình phần cứng**: y hệt tab Kích thước cánh tay của fivebar_app, thêm tốc độ / gia tốc khớp, thông số động cơ Z, góc servo mở/kẹp từng loại quân.
+# Robot cờ vua five-bar
 
 ## Cấu trúc thư mục
 
@@ -37,8 +20,6 @@ chessrobot_final/
 ├─ stockfish/               Stockfish cho Windows (kèm giấy phép GPL và mã nguồn)
 ├─ tools/, docs/            bộ đọc chú thích settings.yaml, SPEC.md, CONFIG_REFERENCE.md
 ```
-
-Đã bỏ (không cần cho bản cuối): bộ test pytest, firmware chính cũ của chessrobot (giao thức HOME/MOVE), bộ sinh header firmware, `testi2c`, `as5600_check`.
 
 ## 1. Cài đặt (một lần)
 
@@ -119,13 +100,3 @@ python -m final_app.main
 | **Nhật ký** | Log của chương trình |
 
 Ở đầu cửa sổ: trạng thái chương trình, **Vị trí khớp: đã / CHƯA đồng bộ**, huy hiệu **ESP32**, nút **DỪNG KHẨN CẤP** (luôn bấm được, gửi `STOP` dừng ngay động cơ bước và động cơ Z).
-
-## Cần biết
-
-- **Không có homing khớp bằng công tắc**: firmware đếm xung từ 0 khi bật nguồn. Vị trí khớp được biết sau khi **Đồng bộ** (tab Điều khiển thủ công). Nếu bấm Bật chương trình khi chưa đồng bộ, chương trình coi cánh tay đang ở vị trí trên hình (sau khi mở là vị trí nghỉ) và ghi cảnh báo vào Nhật ký. ESP32 khởi động lại (dòng `READY`) thì mất đồng bộ.
-- Hai công tắc hành trình là công tắc **trục Z** (TRÊN = chân 35, DƯỚI = chân 34). Chương trình gửi `LIMSAFE 0` mỗi khi kết nối để firmware không dừng động cơ bước khi Z chạm công tắc.
-- Trục Z là **động cơ bước thứ 3** của firmware (Nema17 + A4988, EN = D4, STEP = D18, DIR = D19, MS1/MS2/MS3 nối 3V3 = 1/16 bước = 3200 xung/vòng), lệnh `ST 3 ...`, chiều "+" = NÂNG. Firmware **tự dừng Z** khi chạm công tắc theo chiều đang chạy (dòng `ZSTOP,top|bottom,<vị trí>`) và từ chối chạy tiếp về phía công tắc đang chạm (`ERR,zlimit`), kể cả khi chạy tay ở tab Kiểm tra phần cứng. Tốc độ, gia tốc, giảm tốc gần công tắc và thời gian chờ (`Z_TIMEOUT`) do máy tính quyết định (`electrical.z_axis` trong settings.yaml): đổi không cần nạp lại firmware.
-- Bấm **Nâng Z** mà trục Z đi xuống (chương trình báo `LIMIT_Z` "Z chạy ngược chiều"): đổi `electrical.z_axis.raise_dir_high` (true ↔ false), không cần nạp lại firmware. Chỉnh dòng A4988 bằng biến trở Vref cho hợp với Nema17 (Vref ≈ 8 × I × 0,1 Ω với điện trở cảm 0,1 Ω).
-- Lỗi phần cứng trong ván (Z không tới công tắc, cả 2 công tắc cùng báo chạm, động cơ dừng trước đích, mất kết nối, chưa đồng bộ) dừng tất cả và đưa chương trình về trạng thái lỗi; xử lý xong thì homing lại.
-- Model `data/models/yolo/weights.pt` đi kèm có **12 lớp** (`white_pawn`…). Tab Kiểm tra camera & YOLO dùng được model này, nhưng khi chơi chương trình (như chessrobot) cần đủ **14 lớp** theo thứ tự `P N B R Q K p n b r q k hand robot_gripper`; model khác bị từ chối và chương trình đề nghị dùng OpenCV dự phòng.
-- Nhiều giá trị trong `settings.yaml` còn nằm trong danh sách `assumed` (chưa đo trên robot thật): vị trí khay quân bị ăn, ô dự trữ, điểm đỗ, góc kẹp... Chương trình vẫn chạy nhưng ghi cảnh báo; hãy đo và sửa ở tab Cấu hình phần cứng / Cấu hình chung.
